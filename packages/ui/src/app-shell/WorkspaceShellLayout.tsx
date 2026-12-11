@@ -1,6 +1,6 @@
 /* eslint-disable max-lines -- workspace shell 当前集中编排 sidebar、chat、terminal 和 browser pane 的布局联动，先保持单文件收口，避免为满足行数限制打散关键布局状态。*/
 // Modified by ZCode: F6 A-prime(task-22) —— 采用上游 3.15.1 版后做了代码级 reconcile(见 task-22 提交), Apache-2.0。
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type {
   CSSProperties,
   KeyboardEvent as ReactKeyboardEvent,
@@ -57,6 +57,8 @@ import {
 } from "@/browser-use/useBrowserScreenshotSurfaceRequest.js";
 import { AnimatedTerminalPanel } from "@/app-shell/AnimatedTerminalPanel.js";
 import { SIDE_PANE_DEFAULT_EXPANDED_SIZE } from "@/app-shell/sidePaneLayout.js";
+import { isSidePaneFullViewShortcut } from "@/app-shell/sidePaneFullViewShortcut.js";
+import { sidePaneFullViewReducer } from "@/app-shell/sidePaneFullViewState.js";
 import { useAnimatedResizablePanel } from "@/app-shell/useAnimatedResizablePanel.js";
 import { ensureTaskNavigationWorkspace } from "@/app-shell/taskNavigationWorkspace.js";
 
@@ -462,6 +464,31 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
     rememberExpandedSize: true,
     resizeOnInitialVisibleMount: false,
   });
+  const [{ active: isSidePaneFullView }, dispatchSidePaneFullView] = useReducer(
+    sidePaneFullViewReducer,
+    { active: false, owner: sidePaneOwnerId },
+  );
+  // 退出规则集中在 reducer（toggle / 面板不可见 / owner 变化），这里只负责把事实喂进去。
+  useEffect(() => {
+    dispatchSidePaneFullView({ type: "ownerChanged", owner: sidePaneOwnerId });
+  }, [sidePaneOwnerId]);
+  useEffect(() => {
+    if (!isSidePaneVisible) dispatchSidePaneFullView({ type: "panelHidden" });
+  }, [isSidePaneVisible]);
+  const toggleSidePaneFullView = useCallback(() => {
+    dispatchSidePaneFullView({ type: "toggle" });
+  }, []);
+  useEffect(() => {
+    if (!isDesktop) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isSidePaneFullViewShortcut(event)) return;
+      if (!isSidePaneVisible) return;
+      event.preventDefault();
+      toggleSidePaneFullView();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isDesktop, isSidePaneVisible, toggleSidePaneFullView]);
   const workspaceSessionActionDisabled =
     Boolean(workspaceReadOnlyReason) || reloadSessionDisabled || reloadSessionPending;
   // 文件树打开时任务列表整屏滑出，侧栏里的 New Task 入口也随之不可见。
@@ -1508,6 +1535,8 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       })}
       showWindowControls={usesInlineWindowControls}
       isVisible={isSidePaneVisible}
+      fullView={isSidePaneFullView}
+      onToggleFullView={toggleSidePaneFullView}
       onCloseSidePane={handleToggleSidePane}
       toggleSidePaneShortcutLabel={toggleSidePaneShortcutLabel}
       sidePaneState={sidePaneState}
@@ -1730,7 +1759,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
           <ResizablePanelGroup
             layoutId="workspace-body-layout"
             panelIds={WORKSPACE_BODY_PANEL_IDS}
-            className="min-h-0 flex-1"
+            className="relative min-h-0 flex-1"
           >
             <ResizablePanel
               id="conversation-column"

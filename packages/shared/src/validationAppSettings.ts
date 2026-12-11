@@ -13,6 +13,12 @@ import { providerFamilyConnectionSelectionSettingsSchema } from "./provider-fami
 import { resolveGithubMirrorPrefix } from "./githubMirror.js";
 import { normalizeRemoteAssetCdnBaseUrl } from "./remoteAssetCdn.js";
 import {
+  MAX_WORKSPACE_ADDITIONAL_DIRECTORIES,
+  normalizeWorkspaceAdditionalDirectories,
+} from "./workspaceAdditionalDirectories.js";
+import { appToolSearchModeSchema } from "./toolSearch.js";
+import { normalizeWorkspaceDisplayNames } from "./workspaceProjectView.js";
+import {
   MAX_CUSTOM_DANGEROUS_ENTRIES,
   MAX_DANGEROUS_PATTERN_LENGTH,
   normalizeDangerousPattern,
@@ -62,6 +68,33 @@ export const integratedTerminalShellSelectionSchema = z.discriminatedUnion("mode
   }),
 ]);
 const providerFamilyDomainSchema = z.enum(["zai", "bigmodel"]);
+
+/**
+ * 工作区附加目录表（X16）：键 = workspaceKey，值 = 目录列表。
+ *
+ * 归一化（去空白、去空串、去重、≤256）走 shared 的同一份纯函数：设置页保存与读盘共用，
+ * 手工编辑 setting.json 写进去的重复项/空白项不会绕过。整表无有效项时 `.transform` 返回
+ * undefined —— 「字段缺席」与「空表」等价，不设 default，免得给每份老配置伪造空表。
+ */
+const workspaceAdditionalDirectoriesSchema = z
+  .record(z.string(), z.array(z.string()).max(MAX_WORKSPACE_ADDITIONAL_DIRECTORIES))
+  .transform((value) => normalizeWorkspaceAdditionalDirectories(value));
+
+/**
+ * 写入补丁按单键合并：保留空数组（删除信号），由 settingService 用
+ * mergeWorkspaceAdditionalDirectories 应用到当前表。这里不做 transform，否则空列表会
+ * 在服务端看到之前就消失，删除动作退化成「没有改动」。
+ */
+const workspaceAdditionalDirectoriesPatchSchema = z.record(
+  z.string(),
+  z.array(z.string()).max(MAX_WORKSPACE_ADDITIONAL_DIRECTORIES),
+);
+
+/** 工作区展示名（B′ 项目投影）：读盘归一；补丁保留空串作为删除信号。 */
+const workspaceDisplayNamesSchema = z
+  .record(z.string(), z.string())
+  .transform((value) => normalizeWorkspaceDisplayNames(value));
+const workspaceDisplayNamesPatchSchema = z.record(z.string(), z.string());
 
 /**
  * 危险命令清单的用户偏差。三项都是可选的：**缺席即默认**（严格 + 默认项全开），
@@ -555,6 +588,10 @@ const appSettingsObjectSchema = z.object({
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).default([]),
   lastActiveTabIndex: z.number().int().nonnegative().default(0),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
+  workspaceAdditionalDirectories: workspaceAdditionalDirectoriesSchema.optional(),
+  workspaceDisplayNames: workspaceDisplayNamesSchema.optional(),
+  // 工具搜索模式：缺席 = off。不设 default，避免给老配置写进显式值。
+  toolSearchMode: appToolSearchModeSchema.optional(),
   dataBaseDir: z.string().trim().min(1).optional(),
   pendingPostUpdateReleaseNotes: postUpdateReleaseNotesPayloadSchema.optional(),
   receivePreviewUpdates: z.boolean().default(false),
@@ -646,6 +683,10 @@ export const appSettingsPatchSchema = z.object({
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).optional(),
   lastActiveTabIndex: z.number().int().nonnegative().optional(),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
+  // 设置页按单键补丁写入（空列表 = 删除该键）；服务端按键合并，避免跨客户端 last-write-wins。
+  workspaceAdditionalDirectories: workspaceAdditionalDirectoriesPatchSchema.optional(),
+  workspaceDisplayNames: workspaceDisplayNamesPatchSchema.optional(),
+  toolSearchMode: appToolSearchModeSchema.optional(),
   dataBaseDir: z.string().trim().min(1).optional(),
   pendingPostUpdateReleaseNotes: postUpdateReleaseNotesPayloadSchema.optional(),
   receivePreviewUpdates: z.boolean().optional(),

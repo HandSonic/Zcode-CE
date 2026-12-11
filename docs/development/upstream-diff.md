@@ -10,12 +10,15 @@ ZCode-CE 基于 [zai-org/ZCode](https://github.com/zai-org/ZCode)（Apache-2.0�
 
 ## 改动概览
 
-相对上游基线 `872ad96`（`feat: open source`），本仓库已累积 194 个提交、826 个文件变更
-（+99364 / −28229 行，2026-09-25 快照）。下面六类里的**提交哈希与文件清单是各自的落地时刻**，
-行数分布表则是 2026-09-22 的旧快照，只用于看相对量级。改动按主题分为六类。
+相对上游基线 `872ad96`（`feat: open source`），本仓库的提交数与文件变更量随每次提交增长，**不在正文写死**。
+取当前值：
 
-> 计数核对方式：`git rev-list --count 872ad96..HEAD` 与 `git diff --shortstat 872ad96 HEAD`。
-> 这两个数字随每次提交增长，引用前请重新执行 —— 本节其余数字同理。
+```bash
+git rev-list --count 872ad96..HEAD
+git diff --shortstat 872ad96 HEAD
+```
+
+下面六类里的**提交哈希与文件清单是各自的落地时刻**；改动按主题分类，不按提交顺序。
 
 ### 1. 移除遥测与监控（178 文件，+839 / −21505）
 
@@ -150,7 +153,7 @@ git merge upstream/main
 技术债 #3 已修完，**这里不抄数字**（同 #5 的理由：写死必然过期）。取当前值：
 
 ```bash
-bash scripts/desktop-typecheck-baseline.sh current   # 结果写在 .reverse/16-typecheck-baseline/current.*.txt
+bash scripts/desktop-typecheck-baseline.sh current   # 结果写在 .local/archive/16-typecheck-baseline/current.*.txt
 bash scripts/desktop-typecheck-baseline.sh diff      # 只报相对 HEAD 的新增（改动 desktop 后跑这条）
 ```
 
@@ -159,9 +162,9 @@ bash scripts/desktop-typecheck-baseline.sh diff      # 只报相对 HEAD 的新�
 （复核方式：先确认 tsc 真的在检查这些文件 —— 往 `src/main/` 与 `src/renderer/src/` 各放一个
 故意的类型错误，两边都如期报 `TS2322`，再删掉。）
 ⚠️ **当前状态**：main 与 renderer 的类型错误均已清零（`ce03e36` main 77→0、`5cbe4cd` renderer 114→0）。
-`.reverse/16-typecheck-baseline/current.*.counts` 中若见 09-22 的旧值，那是**修复前**的快照
-（已于 2026-10-03 归档到 `.reverse/archive/16-typecheck-baseline/`）——**别拿它当当前值**；
-脚本下次运行会在 `.reverse/16-typecheck-baseline/` 重新生成。
+`.local/archive/16-typecheck-baseline/current.*.counts` 中若见 09-22 的旧值，那是**修复前**的快照
+（已于 2026-10-03 归档到 `.local/archive/16-typecheck-baseline/`）——**别拿它当当前值**；
+脚本下次运行会在 `.local/archive/16-typecheck-baseline/` 重新生成。
 
 技术债 #5 的两级判定：
 

@@ -13,7 +13,7 @@ macOS 客户端**不检查更新**：未签名包不具备自动更新链路所�
 在 darwin 保持关闭。客户端在 darwin 打包态显式跳过更新检查（不发起请求、不报错），菜单
 「检查更新」会给出确定性提示并引导从 GitHub Releases 下载新版本；开发态调试与配置了更新源
 覆盖（自建 feed / 镜像）的 macOS 部署不受此限制。设计与测试见
-[136-darwin-auto-update-skip](../development/136-darwin-auto-update-skip.md)。
+[136-darwin-auto-update-skip](../../.local/reports/engineering/darwin-auto-update-skip.md)。
 
 ## 版本号
 
@@ -206,16 +206,40 @@ pnpm licenses:notices   # 重新生成 THIRD-PARTY-NOTICES.md 与 third-party/in
 
 ### 2. 本地预检
 
-发布前至少确认这几项通过。**前四项 CI 也会跑**（`ci.yml` 的 verify job），本地先跑能省一轮往返；
-**最后一项 `pnpm licenses:check` CI 刻意不跑，只有本地手动跑这一条路**：
+发布前至少确认这几项通过。**除 `licenses:check` 外 CI 也会跑**（`ci.yml` 的 verify job），本地先跑能省一轮往返；
+**`pnpm licenses:check` CI 刻意不跑，只有本地手动跑这一条路**：
 
 ```bash
 pnpm fmt:check
 pnpm lint
 pnpm typecheck
+pnpm typecheck:cli   # CLI 五个包是独立 tsc 工程，不并入根 typecheck
 pnpm test
+pnpm architecture:check --changed
 pnpm licenses:check   # ⚠️ CI 不跑这一项，必须本地手动跑
 ```
+
+本机发包链验证（可选，推荐在改过 desktop/main/preload 或依赖后跑一次；Linux 上只产出 Linux 四件套）：
+
+```bash
+pnpm bundle:desktop --os linux --arch x64
+```
+
+它同时执行运行时资产准备、构建、electron-builder 打包、产物校验与体积审计。
+
+打包产物做一次启动冒烟（CI 的 Linux 构建后也会跑同一条，见
+[ci.md](ci.md) 的「打包版启动冒烟」）：
+
+```bash
+DISPLAY=:0 node scripts/desktop-startup-smoke.mjs --app-dir packages/desktop/dist/linux-unpacked
+# 无显示会话时：
+xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" \
+  node scripts/desktop-startup-smoke.mjs --app-dir packages/desktop/dist/linux-unpacked
+```
+
+它断言打包版 `window.zcode`（preload 桥）、`#root`（renderer 挂载）与主进程 `dom-ready`
+三条；失败退出码 1 并打印 stdout/stderr 与应用日志尾部。**这条冒烟代替不了人工** ——
+GUI 交互（登录、弹窗、拖拽）仍需目视与点击，DWM/GPU 合成类问题也只能在真机上看。
 
 > **为什么 `licenses:check` 不进 CI**：它比对的平台包集合与 runner 平台相关，在 CI 环境会因平台差异
 > 产生与改动无关的失败（`.github/workflows/ci.yml` 里那行注释写的就是这个理由；`release.yml` 同样没有它）。
@@ -364,7 +388,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 
 ### 只写「改了什么 + 影响」，不写「为什么」
 
-「为什么这么改」属于**开发日志**（`.reverse/` 下的分析报告、commit message），不属于发版说明，
+「为什么这么改」属于**开发日志**（`.local/` 下的分析报告、commit message），不属于发版说明，
 **也不要在正文里链接它们** —— 那个目录本地忽略、不入库，对读者是死链。
 发版说明里出现大段背景与推理，会把用户真正要看的「改动与影响」淹掉。
 
@@ -419,7 +443,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 | 文档索引                       | `README.md` 的「文档」一节                                                                           |
 | 顶部的「中文 · English」锚点行 | 直接删 —— 正文本身双语，往下滚就是英文，锚点没有实际作用                                             |
 
-## 「同步上游」条目（每版必写）
+## 「同步上游」条目（有上游条目时必写）
 
 **背景**：上游有时只发**闭源包**、有时更新**开源仓库**。用户需要知道"我们这次在上游那里同步了什么"，
 而且必须能区分「**我们做了 A**」与「**上游有 A、我们有意没跟**」—— 否则读者无法判断是漏了还是刻意跳过。
@@ -444,7 +468,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 - `已跟进`：本版已吸收；
 - `未跟进（有意）`：**上游有、我们决定不要或排后** —— 必须给一句原因；
 - `部分跟进`：只做了一部分，**必须写清剩下什么**；
-- `不适用`：**查过、上游也没有**（例如云 relay、配对服务器、移动壳）—— 这一档是**防止后人重复怀疑**的记录。
+- `不适用`：**查过、上游也没有**（例如官方云端运营活动、中继服务端；relay 客户端与 Android 壳随上游开源树分发，属另一档）—— 这一档是**防止后人重复怀疑**的记录。
 
 ### 两条边界
 
@@ -452,6 +476,9 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
    **删掉它读者会不会少知道一件可操作或需要知道的事？** 不会就删。
 2. `未跟进（有意）` 与 `部分跟进` 里**用户可见的后果**（协议不兼容、入口默认关闭等），
    **同时在「已知限制」里落一条并互相引用** —— 不能让读者只在"同步情况"里看到一半。
+
+**热修（`.fix.M`）例外**：只修补本仓库自身缺陷、没有任何上游条目时整节省略 ——
+写一节「本版无上游同步」对读者没有信息量。
 
 ### 台账（跨版本累积，不是 release notes）
 
@@ -464,7 +491,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 ### 每次上游发布后的动作
 
 1. `git fetch upstream --tags`，算 fork 点与领先/落后（命令见台账的「基线」节）；
-2. 按区域做差异分析（协议族 → 能力 → 口吻），**结论先落 `.reverse/` 报告再改代码**；
+2. 按区域做差异分析（协议族 → 能力 → 口吻），**结论先落 `.local/` 报告再改代码**；
 3. 把本版要跟的项写进 release notes 的「同步上游」，把全部项写进台账；
 4. **逆向时代的结论要回头复核**：有源码后逐条确认（当前结论形态见上游同步台账的「源码复核后确认的形态」一节）。
 

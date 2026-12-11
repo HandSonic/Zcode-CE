@@ -180,7 +180,7 @@ try {
   //   ⇒ 进程被**裸信号**杀死。而 node-pty 对裸信号死亡报的是 exitCode=0 / signal=<n>
   //   （实测：kill SIGTERM ⇒ {exitCode:0, signal:15}）⇒ **原来的 assert.equal(exitCode, 0)
   //   在"被信号杀死"时也会通过** —— 它自称验"键盘优雅退出(0)"，实际让它通过的是信号致死。
-  //   （此段归因与校准由 .reverse/124-smoke-timing/FINDINGS.md 的真终端模拟器实验给出；
+  //   （此段归因与校准由 .local/reports/engineering/smoke-flaky/FINDINGS.md 的真终端模拟器实验给出；
   //    早先"Ctrl-C 落在启动屏"与"两屏交替"两种解释都已被该实验推翻：
   //    启动屏文案在 ≥1605ms 消失且不再回来，两屏是先后切换、不共存；
   //    EmptyTranscriptLogo 被两个屏幕共用且带逐帧动画，在原始字节流里看起来像"共存"。）
@@ -197,9 +197,11 @@ try {
   // （见 .github/workflows/release.yml 的 headless server package job），因此成立；
   // 在 Windows 上直接跑这个脚本会因信号语义不同而失败。
   process.kill(terminal.pid, "SIGTERM");
+  // 超时是「挂死」的判据，不是性能断言：20s 仍能抓住真挂死，又不会被 CI 负载下的启动/关机
+  // 拖慢误伤（2026-10-29 nightly ubuntu 在 8s 上偶发失败，同 commit 此前连续 7 次绿）。
   const tuiExit = await Promise.race([
     tuiExited,
-    setTimeout(8000).then(() => {
+    setTimeout(20_000).then(() => {
       throw new Error("TUI did not exit after SIGTERM (可能挂死)");
     }),
   ]);

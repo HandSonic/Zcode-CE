@@ -275,6 +275,7 @@ import {
   conversationTopicWireCandidateSchema,
   conversationTelemetryFactSchema,
   cuaPermissionObservationSchema,
+  sessionsIndexReconcileResultSchema,
   sessionsIndexTopic,
   sessionsIndexTopicWireCandidateSchema,
   MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE,
@@ -386,6 +387,7 @@ type SessionCreateCompatField =
   | "mcpServers"
   | "toolAllowlist"
   | "toolDenylist"
+  | "additionalDirectories"
   | "offPeakToolEnabled"
   | "dynamicWorkflowEnabled";
 type SessionResumeCompatField =
@@ -411,6 +413,8 @@ const SESSION_CREATE_OPTIONAL_COMPAT_FIELDS = new Set<SessionCreateCompatField>(
   // 的 .strict() schema 不认，需可降级重试而不是整个 createSession 硬失败。
   "toolAllowlist",
   "toolDenylist",
+  // X16 附加目录：旧 app-server 的 strict schema 不认时省略重试（创建会话不携带附加目录）。
+  "additionalDirectories",
   // Off-Peak 工具面 flag 同为可降级字段；旧 app-server 不认时省略重试（工具随之不注册，fail-closed）。
   "offPeakToolEnabled",
   // 动态工作流灰度 flag 同理：旧 CLI 不认时
@@ -674,6 +678,10 @@ function buildSessionCreateParams(
     ...(params.mcpServers !== undefined && !omittedFields.has("mcpServers")
       ? { mcpServers: params.mcpServers }
       : {}),
+    // X16 附加目录：创建期参数，事后补不了；旧 CLI 不认时经 compat 省略（等价于无附加目录）。
+    ...(params.additionalDirectories !== undefined && !omittedFields.has("additionalDirectories")
+      ? { additionalDirectories: params.additionalDirectories }
+      : {}),
     // CUA 工具隔离字段是可降级的：旧 app-server 的 .strict() schema 若不认，兼容重试会把它们放进
     // omittedFields 省略后重试（而不是硬失败）。故这里必须同样受 omittedFields 门控。
     ...(params.toolAllowlist !== undefined && !omittedFields.has("toolAllowlist")
@@ -824,7 +832,7 @@ function providerRuntimeHeadersRequestKey(
 /**
  * 渲染层允许注入的运行时请求头白名单（逐字对齐官方 host：
  * `["X-Aliyun-Captcha-Verify-Param","X-Aliyun-Captcha-Verify-Region"]`，见
- * asar-out/out/host/index.js @357101 与 docs/development/130-start-plan-captcha-spec.md §4.3）。
+ * asar-out/out/host/index.js @357101 与 docs/development/start-plan-captcha.md §4.3）。
  *
  * 只有这两个头会被并入账号鉴权材料——渲染层不得借此注入任意请求头（spec §5 不变量 2）。
  */
@@ -953,6 +961,13 @@ interface CreateZCodeAgentServiceOptions extends Omit<
   resolveSessionRuntimePreferences?: (
     scope: ZCodeSessionRuntimePreferencesScope,
   ) => Promise<ZCodeSessionRuntimePreferencesResult>;
+  /**
+   * X16：冷恢复/订阅时按 workspaceKey 解析附加目录。Host 从设置读（task-51/52 的同一来源）。
+   * 只影响订阅参数（一次性），不重读已运行会话；缺省 = 无附加目录。
+   */
+  resolveWorkspaceAdditionalDirectories?: (
+    workspaceKey: string,
+  ) => Promise<readonly string[] | undefined>;
   /** manual run 落库后由当前 host 直接派发；返回时 prompt 必须已被 session 接受。 */
   onAutomationManualRunRequested?: (params: {
     automation: ZCodeAutomation;
@@ -2529,7 +2544,7 @@ export function createZCodeAgentService(
           //   if (mr && Ze && Ze.mode !== "start-plan") { 短路自答; return }
           // CE 此前丢掉了 `mode !== "start-plan"` 这一半，于是 start-plan 也被短路自答，
           // 渲染层永远收不到请求 ⇒ 模型请求永远不带 X-Aliyun-Captcha-Verify-Param ⇒ 必然 3007。
-          // 见 docs/development/130-start-plan-captcha-spec.md §4.2 与 126 报告 §2.3。
+          // 见 docs/development/start-plan-captcha.md §4.2 与 126 报告 §2.3。
           if (accountRequestAuthService && accountAccess && accountAccess.mode !== "start-plan") {
             // 非 start-plan 的 Account API Key / Team Runtime Key / Individual JWT
             // 都不需要 Renderer 交互：Host 按 Model 固定的 Account Access 自动应答，
@@ -5665,6 +5680,22 @@ export function createZCodeAgentService(
           return undefined;
         });
       const taskMetaReadMs = Math.max(0, Math.round(performance.now() - taskMetaStartedAt));
+      // X16：冷恢复的附加目录在 CLI 是订阅参数（一次性进入 runtime）。读设置失败不阻塞
+      // 恢复——没有目录仍能打开会话，只是模型看不到附加范围。
+      const additionalDirectories = options?.resolveWorkspaceAdditionalDirectories
+        ? await options
+            .resolveWorkspaceAdditionalDirectories(resolveWorkspaceKey(params))
+            .then((list) => (list && list.length > 0 ? [...list] : undefined))
+            .catch((error: unknown) => {
+              logger.warn(undefined, "读取冷恢复附加目录失败，按无附加目录订阅", {
+                error: error instanceof Error ? error.message : String(error),
+                event: "v4.conversation.subscribe.additional_directories_failed",
+                sessionId: params.sessionId,
+                workspaceKey: resolveWorkspaceKey(params),
+              });
+              return undefined;
+            })
+        : undefined;
       const cliRequestStartedAt = performance.now();
       const result = await client.request(
         V4_METHODS.conversationSubscribe,
@@ -5675,6 +5706,7 @@ export function createZCodeAgentService(
           // 冷订阅过去只传 sessionId，CLI 只能从历史 session.path 反推
           // workspace 身份；该路径已可能被 path.resolve 改写。当前 attachment 才是权威来源。
           workspace: buildWorkspaceRef(params),
+          ...(additionalDirectories ? { additionalDirectories } : {}),
           ...(resumeThoughtLevel ? { resumeThoughtLevel } : {}),
           ...(params.base ? { base: params.base } : {}),
           ...(params.visibility ? { visibility: params.visibility } : {}),
@@ -6165,6 +6197,17 @@ export function createZCodeAgentService(
 
     // ── sessions-index 通道（列表活性）：复用 conversationSubscribe RPC，
     // 按 topic 前缀由 CLI server 分派 ──
+
+    async reconcileSessionsIndexV4(params: ZCodeAgentWorkspaceTarget & { sessionIds: string[] }) {
+      // 索引校准是观察者路径：existing-only 缺 runtime 时直接抛 runtimeUnavailable，
+      // 不能为了对账拉起新进程（那会把一次列表校准变成一次冷启动）。
+      const client = await getReadOnlyClient(params, "existing-only");
+      return client.request(
+        V4_METHODS.sessionsIndexReconcile,
+        { workspaceId: resolveWorkspaceKey(params), sessionIds: params.sessionIds },
+        sessionsIndexReconcileResultSchema,
+      );
+    },
 
     async subscribeSessionsIndexV4(params: ZCodeAgentSessionsIndexSubscribeParams) {
       // 侧栏会同时登记所有 restored workspace。被动订阅若使用启动型 client，

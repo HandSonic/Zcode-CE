@@ -12,6 +12,7 @@ import {
   sumWindowUnreadCounts,
   syncAppUnreadBadge,
 } from "./unreadBadge.js";
+import { createUnreadOverlayIcon } from "./unreadOverlayIcon.js";
 import { attachDesktopWindowSizePersistence, type DesktopWindowSize } from "./desktopWindowSize.js";
 import {
   registerMainApplicationWindow,
@@ -324,6 +325,13 @@ export function syncApplicationUnreadBadge(windowUnreadCountMap: Map<number, num
     setBadgeCount: (count) => {
       app.setBadgeCount(count);
     },
+    setOverlayIcon: (count) => {
+      // Windows：overlay 是窗口级的，广播给所有窗口；0 即清除。
+      const icon = count > 0 ? createUnreadOverlayIcon() : null;
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.setOverlayIcon(icon, count > 0 ? `${count} unread` : "");
+      }
+    },
   });
 }
 
@@ -374,7 +382,7 @@ export function handleDesktopWindowCloseRequest(options: {
   explicitQuitRequested?: boolean;
   closeToTray?: boolean;
   /**
-   * Linux 关闭驻留的托盘能力(spec:docs/development/151-linux-close-to-tray.md)。
+   * Linux 关闭驻留的托盘能力(spec:docs/development/linux-tray.md)。
    * GNOME 等无 StatusNotifierWatcher 的桌面托盘不渲染且不报错,必须在隐藏前显式确认能力;
    * 空值按不可用安全默认,走确认退出路径,避免窗口隐藏后失联。
    */

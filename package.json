@@ -1,6 +1,6 @@
 {
   "name": "zcode",
-  "version": "3.15.1-ce.1",
+  "version": "3.16.3-ce.1.fix.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -16,7 +16,7 @@
     "prepare:desktop-runtime": "pnpm --filter @zcode/desktop prepare:runtime-assets",
     "dep:graph": "node scripts/dependency-graph.mjs",
     "dep:refs": "node scripts/dep-refs.mjs",
-    "verify:pre-push": "pnpm run typecheck && pnpm run lint && pnpm run fmt:check && node scripts/check-doc-freshness.mjs && pnpm run licenses:freshness && pnpm run test && pnpm run architecture:check -- --changed",
+    "verify:pre-push": "pnpm run typecheck && pnpm run typecheck:cli && pnpm run lint && pnpm run fmt:check && node scripts/check-doc-freshness.mjs && node scripts/check-doc-index.mjs && pnpm run licenses:freshness && pnpm --filter @zcode/server --filter @zcode/web build && pnpm run test && pnpm run architecture:check -- --changed",
     "build": "pnpm -r build",
     "build:desktop-agent:bytecode": "node scripts/build-desktop-agent-bytecode.mjs",
     "build:zcode": "node scripts/build-zcode.mjs",
@@ -26,7 +26,8 @@
     "build:native-search": "node scripts/build-native-search-tools.mjs",
     "pack:native-search": "node scripts/package-native-search-tools.mjs",
     "clean": "node scripts/clean.mjs",
-    "typecheck": "tsc -b packages/rpc packages/provider packages/provider-node packages/shared packages/services packages/client packages/server packages/zcode-server-cli packages/ui packages/web packages/desktop/tsconfig.host.json packages/desktop/tsconfig.preload.json packages/desktop/tsconfig.main.json packages/desktop/tsconfig.renderer.json packages/desktop/tsconfig.scheduler.json",
+    "typecheck:cli": "node scripts/typecheck-cli.mjs",
+    "typecheck": "tsc -b packages/rpc packages/provider packages/provider-node packages/shared packages/services packages/client packages/server packages/zcode-server-cli packages/ui packages/web packages/desktop/tsconfig.host.json packages/desktop/tsconfig.preload.json packages/desktop/tsconfig.main.json packages/desktop/tsconfig.renderer.json packages/desktop/tsconfig.scheduler.json && tsc -p packages/zcode-cua --noEmit",
     "test": "node scripts/run-tests.mjs",
     "licenses:notices": "node scripts/licenses.mjs notices",
     "licenses:check": "node scripts/licenses.mjs check",
@@ -35,6 +36,7 @@
     "bundle:desktop:win7": "node scripts/bundle-desktop-win7.mjs",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
+    "docs:index:check": "node scripts/check-doc-index.mjs",
     "knip": "knip",
     "count-lines": "bash scripts/count-lines.sh",
     "prepare:remote-assets": "pnpm --filter @zcode/desktop prepare:remote-assets",
@@ -68,6 +70,7 @@
     "istanbul-lib-instrument": "6.0.3",
     "knip": "^6.0.6",
     "lint-staged": "^17.0.8",
+    "node-pty": "^1.1.0",
     "oxfmt": "^0.41.0",
     "oxlint": "^1.57.0",
     "postject": "1.0.0-alpha.6",
@@ -75,7 +78,10 @@
     "ts-morph": "^28.0.0",
     "tsx": "^4.19.4",
     "turbo": "^2.4.0",
-    "typescript": "^6.0.2"
+    "typescript": "^6.0.2",
+    "ws": "^8.20.0",
+    "yaml": "^2.9.0",
+    "yazl": "^3.3.1"
   },
   "peerDependencies": {
     "@tanstack/react-virtual": "^3.13.23"
@@ -88,7 +94,10 @@
     "overrides": {
       "react": "19.2.7",
       "react-dom": "19.2.7",
-      "unzipper": "0.12.5"
+      "unzipper": "0.12.5",
+      "undici@6.23.0": "6.29.1",
+      "undici@^7.19.0": "7.30.1",
+      "@modelcontextprotocol/sdk": "1.32.2"
     },
     "patchedDependencies": {
       "@ai-sdk/openai-compatible@2.0.60": "patches/@ai-sdk__openai-compatible@2.0.60.patch",
