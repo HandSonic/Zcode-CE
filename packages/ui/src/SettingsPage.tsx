@@ -10,6 +10,7 @@ import {
 } from "react";
 import type {
   AppSettings,
+  AppToolSearchMode,
   DangerousCommandPolicy,
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
@@ -70,6 +71,8 @@ import { SegmentPill } from "@/settings/PluginStoreListView.js";
 import { PluginsSection } from "@/settings/PluginsSection.js";
 import { HooksSection } from "@/settings/HooksSection.js";
 import { WorkspaceFileSearchSection } from "@/settings/WorkspaceFileSearchSection.js";
+import { WorkspaceAdditionalDirectoriesSection } from "@/settings/WorkspaceAdditionalDirectoriesSection.js";
+import { WorkspaceManagementSection } from "@/settings/WorkspaceManagementSection.js";
 import { MemorySettingsSection } from "@/settings/MemorySettingsSection.js";
 import { BrowserSettingsSection } from "@/settings/BrowserSettingsSection.js";
 import { ComputerUseSection } from "@/settings/ComputerUseSection.js";
@@ -897,6 +900,17 @@ export function SettingsPage({
           stateAfter: enabled ? "enabled" : "disabled",
         },
       });
+    },
+    [updateSharedSettings],
+  );
+  const handleToolSearchModeChange = useCallback(
+    async (next: AppToolSearchMode) => {
+      setToolPolicySaving(true);
+      try {
+        await updateSharedSettings({ toolSearchMode: next });
+      } finally {
+        setToolPolicySaving(false);
+      }
     },
     [updateSharedSettings],
   );
@@ -1957,6 +1971,13 @@ export function SettingsPage({
                             workspacePath={activeWorkspacePath}
                             workspaceIdentity={activeWorkspaceIdentity}
                           />
+                        ) : activeSection === "workspaceAdditionalDirectories" ? (
+                          <WorkspaceAdditionalDirectoriesSection
+                            workspacePath={activeWorkspacePath}
+                            workspaceIdentity={activeWorkspaceIdentity}
+                          />
+                        ) : activeSection === "workspaceManagement" ? (
+                          <WorkspaceManagementSection />
                         ) : activeSection === "browser" ? (
                           <BrowserSettingsSection
                             isDesktop={Boolean(isDesktop)}
@@ -1986,8 +2007,10 @@ export function SettingsPage({
                           // 与当前打开哪个 workspace 无关。资源级启停归各自资源页。
                           <ToolPolicySection
                             policy={sharedSettings?.dangerousCommandPolicy}
+                            toolSearchMode={sharedSettings?.toolSearchMode}
                             saving={toolPolicySaving}
                             onChange={handleDangerousCommandPolicyChange}
+                            onToolSearchModeChange={handleToolSearchModeChange}
                           />
                         ) : activeSection === "feedback" ? (
                           // 「反馈与诊断」只依赖本机能力（GitHub 预填链接 / 本地日志归档），

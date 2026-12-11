@@ -13,25 +13,28 @@
 
 在 `main` 的 push 与所有 pull request 上运行，串行执行：
 
-| 步骤     | 命令                                       |
-| -------- | ------------------------------------------ |
-| 类型检查 | `pnpm typecheck`                           |
-| Lint     | `pnpm lint`                                |
-| 格式检查 | `pnpm fmt:check`                           |
-| 测试     | `pnpm test`                                |
-| 架构检查 | `pnpm run architecture:check -- --changed` |
-| 构建检查 | 见下方「构建检查」                         |
+| 步骤     | 命令                                              |
+| -------- | ------------------------------------------------- |
+| 类型检查 | `pnpm typecheck` + `pnpm typecheck:cli`           |
+| Lint     | `pnpm lint`                                       |
+| 格式检查 | `pnpm fmt:check`                                  |
+| 文档     | `check-doc-freshness.mjs` + `check-doc-index.mjs` |
+| 测试     | `pnpm test`                                       |
+| 架构检查 | `pnpm run architecture:check -- --changed`        |
+| 构建检查 | 见下方「构建检查」                                |
 
 用 `fetch-depth: 0` 做完整克隆，因为 `architecture:check --changed` 需要与基线比较变更集，
 浅克隆会让它算错改动范围。
 
-**`pnpm test` 在 CI 上跑的是「无构建产物」形态**：它前面只有 `pnpm typecheck`，而该工程列表
-（根 `package.json` 的 `typecheck`）**不含 `apps/zcode-cli`** ⇒ `apps/zcode-cli/packages/*/dist`
-在 runner 上从不存在。因此 `scripts/run-tests.mjs` 对 `apps/zcode-cli/**` 的测试包追加
-`--import packages/services/test/support/zcodeSourceResolver.mjs`，把 `@zcode/*` 解析到源码；
-根 `packages/*` 的 `dist` 由 typecheck 真产出，保持按 `exports` 解析。
-**本地复刻 CI 时必须先移走这些 dist**，否则「本机构建过」会掩盖这条链路的失败
-（`ERR_MODULE_NOT_FOUND`）—— 见 `docs/development/local-setup.md`。
+**`pnpm test` 的产物前提**：CLI 子树（`apps/zcode-cli/packages/*/dist`）由
+`pnpm typecheck:cli` 在 Test 之前构建（canonical 清单逐包 `build`，见
+`scripts/cli-workspace-builds.mjs`）；`packages/server` / `packages/web` / `packages/zcode-server-cli`
+的 `dist` 也会显式构建（`exposureGateHttp` 与 `distEntrypoints` 这类断言读的是构建产物，
+缺产物会显式 skip）。`scripts/run-tests.mjs` 仍对 `apps/zcode-cli/**` 追加
+`--import packages/services/test/support/zcodeSourceResolver.mjs`，把 `@zcode/*` 解析到源码，
+所以 CLI 测试不依赖这些 dist；根 `packages/*` 的 `dist` 由 typecheck 真产出，保持按 `exports` 解析。
+**本地验证时仍建议先删除 CLI 的 dist 再跑 `typecheck:cli`**，确认没有依赖历史产物 ——
+见 `docs/development/local-setup.md`。
 
 **同一个「无产物」前提还有第二种失败形态：包内相对导入指向被 gitignore 的生成文件。**
 `@zcode/dynamic-workflow` 的 `src/compiler/compile.ts` 导入 `./libs.generated.js`，
@@ -116,10 +119,10 @@ node -e "for (const p of ['node-repl-host','core','adapters']) {
 
 ### 触发
 
-| 触发方式            | 行为                                              |
-| ------------------- | ------------------------------------------------- |
-| push tag `v*`       | 构建两个平台并发布到 GitHub Release               |
-| `workflow_dispatch` | 只构建并上传 artifact，不新建 Release（用于演练） |
+| 触发方式            | 行为                                                               |
+| ------------------- | ------------------------------------------------------------------ |
+| push tag `v*`       | 构建 4 个平台 → 冒烟通过 → 发布资产到该 tag 的 Release             |
+| `workflow_dispatch` | 只构建并上传 workflow artifact，不新建、不修改任何 Release（演练） |
 
 Tag 采用 `v` 前缀（如 `v3.14.1-ce.1`），与 electron-builder 默认的 `vPrefixedTagName` 一致。
 
@@ -129,21 +132,28 @@ Tag 采用 `v` 前缀（如 `v3.14.1-ce.1`），与 electron-builder 默认的 `
 | ---------------- | ----------------------- | ---------------------------------------------- |
 | `ubuntu-latest`  | `--os linux --arch x64` | `.AppImage` / `.deb` / `.rpm` / `.pkg.tar.zst` |
 | `windows-latest` | `--os win --arch x64`   | `.exe`（nsis）                                 |
+| `macos-15-intel` | `--os mac --arch x64`   | `.dmg` / `.zip`（ad-hoc 签名）                 |
+| `macos-15`       | `--os mac --arch arm64` | `.dmg` / `.zip`（ad-hoc 签名）                 |
 
-矩阵**串行执行**（`max-parallel: 1`）。原因是两个平台都会调用 electron-builder 的 GitHub
-publisher，而它「先列 Release 再创建」，创建失败没有重试；并行时两边可能同时创建同一个 tag 的
-Release，后者以 422 失败并中断构建。代价是总时长约为两平台之和。
+矩阵**并行执行**（`fail-fast: false`，不设 `max-parallel`）。四个平台互不依赖，任一平台失败
+不影响其它平台继续构建（Windows / macOS 包只能在这里产出）。
+
+历史约束已解除：过去必须 `max-parallel: 1`，因为每个矩阵项都调用 electron-builder 的 GitHub
+publisher，它「先列 Release 再 POST 创建」且创建失败不重试，并发创建会以 422 `already_exists`
+打断构建。发布移出构建阶段后（见「发布两段式」），Release 只由 `publish-release` 创建一次，
+该竞态不存在。
 
 ### Linux 额外依赖
 
 ```bash
-sudo apt-get install -y rpm libarchive-tools
+sudo apt-get install -y rpm libarchive-tools xvfb
 ```
 
 - `rpm`：提供 `rpmbuild`。缺失时 electron-builder 在 rpm 阶段报
   `Need executable 'rpmbuild' to convert dir to rpm`。
 - `libarchive-tools`：提供 `bsdtar`。pacman 目标（`.pkg.tar.zst`）由 fpm 调用
   `bsdtar` 生成，CI 镜像不保证预装。
+- `xvfb`：供「打包版启动冒烟」使用。runner 没有显示会话，Electron 窗口必须在虚拟 X 里创建。
 
 Windows runner 无额外系统依赖。
 
@@ -151,8 +161,13 @@ Windows runner 无额外系统依赖。
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm bundle:desktop --os <linux|win> --arch x64
+pnpm bundle:desktop --os <linux|win|mac> --arch <x64|arm64> --publish never
 ```
+
+`--publish never` 是**硬要求**，与是否 tag 无关：构建阶段永不产出 Release 资产。不传时
+electron-builder 在 CI 下把策略推断成 `onTagOrDraft`，而 GitHub provider 在 `onTagOrDraft`
+下的判据只有「不是 PR」—— 不是 tag 也会发布；而即便只在 tag 发布，发布也会发生在冒烟之前，
+坏包就撤不回来了（3.16.3-ce.1.fix.1 即此形态）。发布统一由 `publish-release` 承担。
 
 两点容易踩：
 
@@ -167,6 +182,87 @@ pnpm bundle:desktop --os <linux|win> --arch x64
 `bundle.mjs` 内部已依次执行 `prepare:runtime-assets` → `build` → electron-builder →
 产物校验 → 体积审计，**不要在它之前重复跑一遍 prepare/build**（资产准备约 10 分钟）。
 
+### 打包版启动冒烟（Linux）
+
+`Build installers` 之后、`Upload installers` 之前跑一次
+`node scripts/desktop-startup-smoke.mjs --app-dir packages/desktop/dist/linux-unpacked`
+（`xvfb-run` 包一层，脚本自身再加 `--no-sandbox --disable-gpu`）。它启动**解包后的发布产物**，
+用 CDP 断言三条硬门：
+
+1. `window.zcode` 存在且非空 —— 由 `packages/desktop/src/preload/index.ts` 的 contextBridge 暴露，
+   打包版 preload 加载失败（例如某个运行时依赖没进包）时它不存在；
+2. `#root` 有子节点 —— renderer 真的挂载了 React，不是白屏；
+3. 主进程日志出现 `dom-ready fired` —— 启动链走到了窗口创建。
+
+失败语义：**它是发布闸门**。job 红 ⇒ `needs: build` 的 `publish-release` 不执行 ⇒ 该 tag 的
+Release 上没有这一版资产；`release-notes` 与 `headless server package` 也一并跳过（它们依赖
+`publish-release`）。所以「冒烟红、资产已发」不会发生。
+
+`Upload installers` 仍是 `if: always()`，但它只上传 workflow artifact（排障用），不构成发布，
+因此构建失败时也保留现场。
+
+边界（如实说明，不要把绿读成「对等真机验证」）：
+
+- 只覆盖 **Linux 解包版**；Windows 的 NSIS 包与 macOS 的 dmg/zip 仍无启动验证
+  （Windows 侧需要真机或 Windows runner 的 GUI 会话，见 `.local/reports/engineering/win-black-window/`）。
+- 防的是「启动链 / preload 加载 / renderer 挂载」类回归，**不防** DWM/GPU 合成类问题
+  （Windows 的 acrylic 透明窗、显卡驱动、远程桌面），那些必须在真机上看。
+- 冒烟通过不代表 GUI 可交互：登录、弹窗、拖拽等交互仍需人工。
+
+**Windows / macOS 的打包只能在 release.yml 里跑**（含 `bundle.mjs` 里的产物校验脚本本身）：
+PR 流水线不执行 `bundle:desktop`，所以打包脚本的跨平台回归只会在打 tag 时暴露。
+改了打包/校验脚本、又要在非发布场景复核时，用 `workflow_dispatch` 手动触发 release.yml：
+
+```bash
+gh workflow run release.yml --ref <分支>
+```
+
+演练**不会改动任何 Release**：`Build installers` 一律 `--publish never`，演练运行只产出
+workflow artifact；且 `publish-release` 带 `if: startsWith(github.ref, 'refs/tags/')`，
+workflow_dispatch 根本不会走到发布步骤。
+
+3.16.3-ce.1.fix.1 的教训：新增的 preload 校验在 Windows 上用 POSIX 路径查询 asar，
+tag 构建才第一次跑到，`build windows` 直接变红（产物本身没问题）。跨平台打包脚本的改动
+必须走一次演练构建（`workflow_dispatch`）再打 tag。
+
+本地复现同一条检查（无显示会话时用 `xvfb-run`）：
+
+```bash
+DISPLAY=:0 node scripts/desktop-startup-smoke.mjs --app-dir packages/desktop/dist/linux-unpacked
+# 或
+xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" \
+  node scripts/desktop-startup-smoke.mjs --app-dir packages/desktop/dist/linux-unpacked
+```
+
+脚本参数（`--timeout` / `--port` / `--data-dir` / `--executable`）见文件头部注释；
+失败时会打印 stdout/stderr 尾部、应用日志尾部与 CDP 捕获的页面异常，退出码 1。
+
+### 发布两段式
+
+发布**不在构建步骤里发生**。整条链是：
+
+| 阶段 | 作业                      | 行为                                                                                                                          |
+| ---- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| 1    | `verify`                  | 与 `ci.yml` 同口径的前置校验                                                                                                  |
+| 2    | `build`（4 平台并行）     | `bundle:desktop --publish never` → 产物校验/体积审计 → Linux 启动冒烟 → 上传 workflow artifact（`if: always()`）              |
+| 3    | `publish-release`         | `needs: build`、仅 tag：合并下载 `zcode-ce-*` artifact → Release 不存在则 `gh release create` → `gh release upload --clobber` |
+| 4    | `release-notes`           | `needs: publish-release`：把 `release-notes.md` 写入 Release 正文                                                             |
+| 5    | `headless-server-package` | `needs: publish-release`：无头发行包 + npm 发布，并 `gh release upload` 挂到同一 Release                                      |
+
+四条不变式：
+
+1. **构建期一律 `--publish never`**（tag 与非 tag 都一样），构建矩阵不持有上传凭据；
+2. **发布点唯一**：只有 `publish-release` 写安装包资产，它 `needs: build`，因此冒烟红就不会发；
+3. **Release 由 `publish-release` 创建**（首次发版，`--generate-notes` 只产出临时占位正文），
+   仓库维护的正文只由 `release-notes` 写入一次，发布步骤不重复维护文案；
+4. **失败必须红**：发布链上没有 `continue-on-error`，发不出去就是红，不伪装成功。
+
+`publish-release` 上传后不会再有「发布超过 2 小时就静默跳过」的行为：`gh release upload --clobber`
+只按名字覆盖资产，与 Release 发布时间无关。
+
+对应护栏：`scripts/test/releaseWorkflowPublishGate.test.mjs`（构建期禁止发布、发布点唯一、
+依赖关系正确、矩阵并行、不残留 `EP_GH_IGNORE_TIME`）。
+
 ### 产物与更新清单
 
 electron-builder 为每个平台生成更新清单，必须与安装包上传到**同一个** Release：
@@ -177,20 +273,27 @@ electron-builder 为每个平台生成更新清单，必须与安装包上传到
 | Windows | `latest.yml`       | `nsis`                                |
 
 差分块 `.blockmap` 必须一并上传，否则 electron-updater 的差分下载退化为全量包。
-工作流把安装包与清单同时上传为 artifact，便于 Release 需要人工补发时取用。
+每个平台的安装包与清单先作为 workflow artifact 上传（`zcode-ce-<platform>`），
+`publish-release` 用 `actions/download-artifact` 合并取回后一次 `gh release upload --clobber`。
+因此这些 artifact 既是发布输入，也是 Release 需要人工补发时的取用来源。
 
 ### 发布状态
 
-`electron-builder.config.js` 里 `releaseType: "release"`，产物直接进正式 Release。
-**不能改成 draft**：draft 对 electron-updater 完全不可见（`releases.atom` 与
+交付形态是**正式 Release**（非 draft）：`gh release create` 创建的就是已发布的 Release。
+不要把它改成 draft —— draft 对 electron-updater 完全不可见（`releases.atom` 与
 `/releases/latest` 都不返回），会让更新链路静默失效。
 
-需要临时改成 draft 或预发布时用 `EP_DRAFT` / `EP_PRE_RELEASE` 环境变量覆盖。
+`electron-builder.config.js` 里的 `publish.releaseType` / `EP_DRAFT` / `EP_PRE_RELEASE` 属于
+electron-publish 的上传路径；本流水线构建期 `--publish never`，这些开关**不参与**实际交付，
+改它们不会改变 Release 的形态。要调整形态请改 `publish-release` 步骤的 `gh` 参数。
 
 ### 重跑已发布超过 2 小时的 tag
 
-electron-publish 对已存在的 Release 有一条时间保护：发布时间超过 2 小时就**只打 warn 并跳过上传**，
-构建仍然显示成功。工作流设置了 `EP_GH_IGNORE_TIME: "true"` 让重跑真正覆盖上传。
+直接重跑该 tag 的 workflow 即可。`publish-release` 用 `gh release upload --clobber`，
+按资产名覆盖，与 Release 的发布时间无关，也不会出现「只打 warn 但显示成功」。
+
+electron-publish 那条「发布超过 2 小时就静默跳过上传」的时间保护只影响它自己的 publisher，
+本流水线已不使用该路径（`--publish never`），因此不再需要 `EP_GH_IGNORE_TIME`。
 
 ### 权限
 
@@ -199,18 +302,19 @@ permissions:
   contents: write
 ```
 
-使用 Actions 自带的 `secrets.GITHUB_TOKEN`，不需要额外 PAT。构建步骤显式注入
-`GH_TOKEN`，因为 electron-builder 的 GitHub publisher 读的是这个变量名。
+使用 Actions 自带的 `secrets.GITHUB_TOKEN`，不需要额外 PAT。只有会写 Release 的步骤注入
+`GH_TOKEN`：`publish-release`（create/upload）、`release-notes`（edit）、
+`headless-server-package`（upload 无头包）。构建矩阵（`build`）不注入任何上传凭据。
 
 ## `cross-platform.yml` — 跨平台实测（三 OS 构建 + smoke）
 
 把 macOS / Windows 的「**能构建 / 能启动 / 能连面板**」从**推断**变成**实测**，而不需要我们自己
-拥有 mac/Windows 硬件。依据：[`.reverse/36-ssh/ROADMAP.md` §1](../../.reverse/36-ssh/ROADMAP.md)
+拥有 mac/Windows 硬件。依据：[`.local/reports/remote/ssh-and-headless/ROADMAP.md` §1](../../.local/reports/remote/ssh-and-headless/ROADMAP.md)
 的阶梯 ①（最便宜，且是 ②③④⑤ 的前置）。
 
 | 项   | 值                                                                                                                                                                                       |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 触发 | `workflow_dispatch`（手动）+ `schedule`（每日 03:00 UTC 漂移检测）                                                                                                                       |
+| 触发 | `workflow_dispatch`（手动，含发版前补测）+ `schedule`（每日 03:23 UTC 漂移检测）                                                                                                         |
 | 矩阵 | `ubuntu-latest` / `macos-latest` / `windows-latest`，`fail-fast: false`                                                                                                                  |
 | 步骤 | checkout → pnpm → node 24.14.0 → `pnpm install --frozen-lockfile` → `node scripts/build-zcode.mjs --allow-placeholder-base-url` → `node scripts/zcode-distribution-smoke.mjs <精确路径>` |
 | 超时 | `timeout-minutes: 60`                                                                                                                                                                    |
@@ -218,8 +322,10 @@ permissions:
 **为什么单独一个 workflow**（既不并进 `ci.yml`，也不并进 `release.yml`）：
 
 - 并进 `ci.yml` ⇒ **每个 PR** 都要在 mac/Windows runner 上跑一遍完整构建 + 解包 + smoke，成本过高。
-  `.reverse/archive/45-release/CE3-CHECKLIST.md` §1 的 F2-M 已定口径：**nightly 或发布前，不进每个 PR**。
+  `.local/archive/45-release/CE3-CHECKLIST.md` §1 的 F2-M 已定口径：**nightly 或发布前，不进每个 PR**。
 - 并进 `release.yml` ⇒ 只有打 tag 才知道结果，而那时已经在发版路径上（红会卡住发版）。
+- 不用 `push` / `pull_request`：F2-M 的口径是不进每个 PR；`schedule` 只负责漂移检测（它永远跑默认分支
+  最新提交，没有「有新提交才跑」的原生过滤），新提交的跨平台验证由发版前手动 `workflow_dispatch` 补。
 
 **为什么用 `--allow-placeholder-base-url` 而不是 `pnpm build:zcode`**：后者要求仓库变量
 `ZCODE_DIST_BASE_URL`，缺失时直接抛错；本工作流不发布，也不该依赖该变量是否存在。
@@ -227,13 +333,19 @@ permissions:
 `scripts/test/installScriptBaseUrl.test.mjs` 钉住，见 [headless-server.md](./headless-server.md) §2 的例外）。
 
 **不设 `continue-on-error`**：某个 OS 跑不通就让它红 —— 那是本工作流要产出的信息本身。
-已知 Windows 上会红（smoke 的 POSIX 专属断言：执行位 755、`SIGTERM` ⇒ 143），
-根因与处置口径见 [headless-server.md](./headless-server.md) §10.1。
+2026-10-30 的手动运行三 OS 全绿（含 Windows）；smoke 对执行位与 `SIGTERM` ⇒ 143
+已按平台分叉（Windows 跳过 POSIX 断言，见 [headless-server.md](./headless-server.md) §10.1），
+不再存在「Windows 必然红」。若某平台回归，仍保持红。
 
 **本地无法验证的部分**：GitHub Actions 只能在 GitHub 的 runner 上执行，**本地无法运行工作流本身**。
-本工作流已做的本地核对只有：YAML 可解析（`yaml.parse`）、步骤/矩阵形状断言、以及
-`scripts/test/releaseWorkflowReleasePaths.test.mjs`（它会扫描**所有** workflow，确认
-`dist/zcode/releases/` 引用都带版本目录）。**三个 OS 上的真实结果尚未观测**，需 push 后在 Actions 页面确认。
+本工作流已做的本地核对只有：YAML 可解析（`yaml.parse`）、步骤/矩阵形状断言、
+`scripts/test/releaseWorkflowReleasePaths.test.mjs`（扫描**所有** workflow，确认
+`dist/zcode/releases/` 引用都带版本目录），以及新增的
+`scripts/test/releaseWorkflowPublishGate.test.mjs`（构建期禁止发布、发布点唯一、
+`publish-release` 的依赖与 tag 条件、矩阵并行、不残留 `EP_GH_IGNORE_TIME`）。
+真实结果已由 2026-10-29 的运行观测到：
+Ubuntu smoke 因 `TUI did not exit after SIGTERM` 失败，Windows / macOS 通过；这类真实失败
+必须保留在工作流里，而不是用 `continue-on-error` 隐藏。
 
 ## 本地无法验证的部分
 

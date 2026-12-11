@@ -17,7 +17,7 @@
  *
  * ## 范围与豁免
  *
- * - 扫描 `README.md`、`AGENTS.md`、`docs/` 下全部 md；跳过 `.reverse/`、`node_modules/`，
+ * - 扫描 `README.md`、`AGENTS.md`、`docs/` 下全部 md；跳过 `.local/`、`node_modules/`，
  *   排除 `release-notes.md`（每版一份的版本快照，不适用 keep-latest）。
  * - `official-diff.md` 的对照表同样是版本快照（清理时豁免），但仍纳入扫描：其存量命中在基线里，
  *   新增同样变红。
@@ -54,7 +54,7 @@ const BASELINE = {
 /** 版本快照类文件（保持快照语义，不适用 keep-latest）。按 basename 匹配。 */
 const SNAPSHOT_FILES = new Set(["release-notes.md"]);
 /** 不追踪 / 不扫描的目录名。 */
-const SKIPPED_DIRS = new Set([".reverse", "node_modules"]);
+const SKIPPED_DIRS = new Set([".local", "node_modules"]);
 
 /** 收集检查目标：README.md、AGENTS.md、docs/ 下全部 md。 */
 function collectTargets() {
@@ -173,7 +173,7 @@ function main() {
         "怎么修：",
         "  把命中的叠层注解原地改写为当前陈述（keep-latest）：不保留旧表述、不留",
         "  「订正 / 原表述 / 此前」式的注解；需要携带「查过了、不存在 / 不提供」的",
-        "  否定式结论时写成当前陈述（例：`官方开源版无云 relay（全仓 0 命中）`）。",
+        "  否定式结论时写成当前陈述（例：`本仓库无云端中继（全仓 0 命中）`）。",
         "  「为什么这么决定」是当前决策的一部分，保留；被推翻的旧理由不留。",
         "  规则与判据见根 AGENTS.md「文档与知识库」节的 keep-latest 三条边界。",
         "  版本快照类文件（release-notes.md 每版一份、official-diff.md 对照表）",

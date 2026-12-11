@@ -16,6 +16,7 @@ import {
   readSafeLocalStorage,
   writeSafeLocalStorage,
 } from "@/lib/browserEnvironment.js";
+import { logger } from "@/logger.js";
 import zhCN from "./locales/zh-CN.js";
 import enUS from "./locales/en-US.js";
 
@@ -69,7 +70,7 @@ function resolveLocaleBroadcastPayload(payload: unknown): LocaleBroadcastPayload
   return null;
 }
 
-function resolveLocalePreferenceFromSettings({
+export function resolveLocalePreferenceFromSettings({
   storedPreference,
   settingsLocale,
   settingsLocalePreference,
@@ -80,11 +81,15 @@ function resolveLocalePreferenceFromSettings({
   settingsLocalePreference: LocalePreference | undefined;
   preferSettingServiceLocale: boolean;
 }): LocalePreference | null {
-  if (preferSettingServiceLocale && settingsLocale) {
-    if (settingsLocalePreference === "system") {
-      return settingsLocale;
-    }
-    return settingsLocale;
+  if (preferSettingServiceLocale) {
+    // 以 setting service 为准（远控）时只看桌面侧的设置，本机残留偏好不参与——否则会出现
+    // 桌面中文、手机英文。
+    //
+    // 桌面选「跟随系统」时返回桌面已解析好的 locale，而不是把 "system" 传下去：Web 远控端没有
+    // 桌面系统语言的解析通道（没有 resolveSystemLocale，也没有暴露宿主 locale 的服务），
+    // 保留 "system" 只会退回到手机浏览器的 navigator 语言。「跟随系统」在远控下的准确含义就是
+    // 跟随桌面的系统语言，而 settingsLocale 正是它的解析结果。
+    return settingsLocale ?? settingsLocalePreference ?? storedPreference ?? null;
   }
 
   return storedPreference ?? settingsLocalePreference ?? settingsLocale ?? null;
@@ -216,41 +221,51 @@ export function ZCodeIntlProvider({
     if (!settingService) return;
     let disposed = false;
     const initialOperationSeq = localePreferenceOperationSeqRef.current;
-    settingService.get().then(async (settings) => {
-      if (disposed || localePreferenceOperationSeqRef.current !== initialOperationSeq) {
-        return;
-      }
-      const nextPreference = resolveLocalePreferenceFromSettings({
-        storedPreference: readStoredPreference(),
-        settingsLocale: settings.locale,
-        settingsLocalePreference: settings.localePreference,
-        preferSettingServiceLocale,
+    settingService
+      .get()
+      .then(async (settings) => {
+        if (disposed || localePreferenceOperationSeqRef.current !== initialOperationSeq) {
+          return;
+        }
+        const nextPreference = resolveLocalePreferenceFromSettings({
+          storedPreference: readStoredPreference(),
+          settingsLocale: settings.locale,
+          settingsLocalePreference: settings.localePreference,
+          preferSettingServiceLocale,
+        });
+        if (disposed) {
+          return;
+        }
+        if (nextPreference) {
+          // 手机远控和桌面连接到同一个 settingService，但手机浏览器本地可能残留
+          // en-US/system 偏好。远控入口必须以桌面 setting.json 为准，否则会出现桌面中文、手机英文。
+          setLocalePreferenceState(nextPreference);
+          if (preferSettingServiceLocale) {
+            persistLocalePreference(nextPreference);
+          }
+          if (nextPreference === "system") {
+            const resolvedLocale = await resolveSystemLocale();
+            if (disposed || localePreferenceOperationSeqRef.current !== initialOperationSeq) {
+              return;
+            }
+            setSystemLocale(resolvedLocale);
+            if (settings.locale !== resolvedLocale) {
+              // setting.json 里的 locale 是 main 进程菜单、远控等非浏览器上下文的实际语言。
+              // system 模式必须使用宿主系统语言；Electron renderer 的 navigator.language 可能和
+              // macOS app.getLocale() 不一致，直接写回会把中文系统错误持久化成英文。
+              enqueueLocalePreferenceUpdate(initialOperationSeq, resolvedLocale, "system");
+            }
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        // 读取 setting.json 失败（首次启动无文件、权限不足、远控 attachment 尚未就绪）时，
+        // 不能让它变成未处理的 rejection：保留 localStorage / 系统语言作为回退，
+        // 否则手机远控页会停在浏览器默认语言，而不是桌面已保存的语言。
+        logger.warn("[IntlProvider] 读取语言设置失败，沿用本地回退", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
-      if (disposed) {
-        return;
-      }
-      if (nextPreference) {
-        // 手机远控和桌面连接到同一个 settingService，但手机浏览器本地可能残留
-        // en-US/system 偏好。远控入口必须以桌面 setting.json 为准，否则会出现桌面中文、手机英文。
-        setLocalePreferenceState(nextPreference);
-        if (preferSettingServiceLocale) {
-          persistLocalePreference(nextPreference);
-        }
-        if (nextPreference === "system") {
-          const resolvedLocale = await resolveSystemLocale();
-          if (disposed || localePreferenceOperationSeqRef.current !== initialOperationSeq) {
-            return;
-          }
-          setSystemLocale(resolvedLocale);
-          if (settings.locale !== resolvedLocale) {
-            // setting.json 里的 locale 是 main 进程菜单、远控等非浏览器上下文的实际语言。
-            // system 模式必须使用宿主系统语言；Electron renderer 的 navigator.language 可能和
-            // macOS app.getLocale() 不一致，直接写回会把中文系统错误持久化成英文。
-            enqueueLocalePreferenceUpdate(initialOperationSeq, resolvedLocale, "system");
-          }
-        }
-      }
-    });
     return () => {
       disposed = true;
     };

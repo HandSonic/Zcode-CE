@@ -147,6 +147,8 @@ export const ServiceChannels = {
   OnboardingRecord: "onboarding-record",
   /** 工作区注册表（M1.3）：可见工作区集合的唯一真相源，只读面 */
   WorkspaceRegistry: "workspace-registry",
+  /** 工作区删除与数据清理（measure / purge / removeFromList） */
+  WorkspaceMaintenance: "workspace-maintenance",
   /** Bots 远程聊天控制服务（IM 机器人渠道） */
   Bots: "bots",
 } as const;
@@ -169,6 +171,8 @@ export const PlatformChannels = {
   PluginSandboxOwnerWebContentsId: "zcode:plugin-sandbox-owner-web-contents-id",
   /** 打开系统目录选择框 */
   SelectDirectory: "zcode:select-directory",
+  /** 打开系统目录选择框（多选）；取消时返回空数组 */
+  SelectDirectories: "zcode:select-directories",
   /** 打开系统文件选择框 */
   SelectFile: "zcode:select-file",
   /** 打开系统多文件选择框 */
@@ -181,6 +185,8 @@ export const PlatformChannels = {
   PrintToPdf: "zcode:print-to-pdf",
   /** Main → Renderer：转发远程连接过程日志 */
   RemoteConnectionLog: "zcode:remote-connection-log",
+  /** Main → Renderer：远端常驻 daemon 的连接状态变化（重连中/已恢复/需重建/已断开） */
+  RemoteDaemonStatusChanged: "zcode:remote-daemon-status-changed",
   /** Main → Renderer：远程 workspace session 已关闭 */
   RemoteSessionClosed: "zcode:remote-session-closed",
   /** 检查目录是否已在其他窗口打开，如果是则激活该窗口 */
@@ -253,8 +259,6 @@ export const PlatformChannels = {
   SetShortcutRecordingActive: "zcode:set-shortcut-recording-active",
   /** Main → Renderer：聚焦到指定 workspace 路径的 tab */
   FocusTab: "zcode:focus-tab",
-  /** Main → Renderer：菜单触发新建 tab */
-  NewTab: "zcode:new-tab",
   /** Main → Renderer：菜单或快捷键请求关闭当前上下文 */
   CloseActiveContextRequest: "zcode:close-active-context-request",
   /** Main → Renderer：内置 webview 请求打开新的浏览器 tab */
@@ -265,6 +269,11 @@ export const PlatformChannels = {
   EmbeddedBrowserPermissionResolve: "zcode:embedded-browser-permission-resolve",
   /** Main → Renderer：agent 首次 browser 命令建好受控 view，通知 renderer 自动开 browser-use tab */
   BrowserViewReady: "zcode:browser-view-ready",
+  /**
+   * Main → Renderer：guest 内发生了下载（`will-download`）。
+   * loadURL 遇到下载响应会以 ERR_FAILED 拒绝，renderer 靠这一帧区分「网络失败」与「下载」。
+   */
+  BrowserViewDownloadStarted: "zcode:browser-view-download-started",
   /** Main → Renderer：agent 正在操作某个 browser-use tab，renderer 临时显示状态图标 */
   BrowserViewOperation: "zcode:browser-view-operation",
   /** Main → Renderer：browser visibility capability 显示/隐藏 IAB 右侧面板 */
@@ -307,7 +316,6 @@ export const PlatformChannels = {
   GetResourceUsageSnapshot: "zcode:get-resource-usage-snapshot",
   SetResourceUsageSamplingActive: "zcode:set-resource-usage-sampling-active",
   /** 打开资源管理器窗口（其他窗口触发） */
-  OpenResourceManager: "zcode:open-resource-manager",
   /** 资源管理器「存储」tab：开始扫描本机 .zcode 占用（main 持有 StorageService，Worker 线程遍历） */
   StorageStartScan: "zcode:storage-start-scan",
   /** 资源管理器「存储」tab：取消扫描 */
@@ -454,6 +462,10 @@ export const PlatformChannels = {
   GetInstalledEditors: "zcode:get-installed-editors",
   /** Renderer → Main：按 bundle id 获取系统应用图标 */
   GetApplicationIcon: "zcode:get-application-icon",
+  /** Renderer → Main：枚举本机文件关联应用（「打开方式」） */
+  GetFileApplications: "zcode:get-file-applications",
+  /** Renderer → Main：用指定系统关联应用打开本机文件 */
+  OpenFileWithApplication: "zcode:open-file-with-application",
   /** Renderer → Main：用指定编辑器打开路径 */
   OpenInEditor: "zcode:open-in-editor",
   /** Renderer → Main：执行桌面窗口级命令 */
@@ -569,6 +581,8 @@ export const HostMessageTypes = {
   CancelRemoteWorkspaceConnect: "cancel-remote-workspace-connect",
   /** main → window Host：为 logical session 绑定 canonical workspace 身份 */
   BindRemoteWorkspaceContext: "bind-remote-workspace-context",
+  /** main → window Host：daemon re-attach 完成（成功/失败），Host 据此决定 recovered 还是 needs-rebuild */
+  RemoteDaemonReattachResult: "remote-daemon-reattach-result",
   /** main → window Host：释放一个远程 logical session */
   DisposeRemoteWorkspaceSession: "dispose-remote-workspace-session",
   /** main → host：复用现有服务，对新的 RPC MessagePort 暴露服务 */
@@ -629,6 +643,10 @@ export const HostResponseTypes = {
   DatabaseStartupState: "database-startup-state",
   /** window Host → main：按 requestId 上报远程连接过程日志 */
   RemoteWorkspaceConnectionLog: "remote-workspace-connection-log",
+  /** window Host → main：远端常驻 daemon 连接状态变化（main 再转发到对应窗口） */
+  RemoteDaemonStatusChanged: "remote-daemon-status-changed",
+  /** window Host → main：请求把 daemon 重连后的新连接重新挂到窗口（main 回复 ReattachResult） */
+  RemoteDaemonReattachRequest: "remote-daemon-reattach-request",
   /** window Host → main：远程 logical session 已建立 */
   RemoteWorkspaceConnected: "remote-workspace-connected",
   /** window Host → main：远程 logical session 建立失败 */
@@ -728,6 +746,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.SelectDirectory]: {
     request: void;
     response: string | null;
+  };
+  [PlatformChannels.SelectDirectories]: {
+    request: void;
+    response: string[];
   };
   [PlatformChannels.SelectFile]: {
     request: void;
@@ -889,6 +911,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.ResetEmbeddedBrowserSitePermission]: {
     request: EmbeddedBrowserSitePermissionResetRequest;
     response: EmbeddedBrowserSitePermissionsSnapshot;
+  };
+  [PlatformChannels.BrowserViewDownloadStarted]: {
+    request: { webContentsId: number; urls: string[] };
+    response: void;
   };
   [PlatformChannels.BrowserViewReady]: {
     request: {
@@ -1188,6 +1214,17 @@ export interface PlatformChannelMap {
   [PlatformChannels.GetInstalledEditors]: {
     request: void;
     response: EditorInfo[];
+  };
+  [PlatformChannels.GetFileApplications]: {
+    request: import("./platform.js").FileApplicationTarget;
+    response: import("./platform.js").FileApplicationInfo[];
+  };
+  [PlatformChannels.OpenFileWithApplication]: {
+    request: {
+      applicationId: string;
+      target: import("./platform.js").FileApplicationTarget;
+    };
+    response: { success: boolean; error?: string };
   };
   [PlatformChannels.GetApplicationIcon]: {
     request: string | import("./platform.js").ApplicationIconRequest;

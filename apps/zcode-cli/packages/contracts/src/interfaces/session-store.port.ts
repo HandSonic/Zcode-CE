@@ -59,6 +59,9 @@ export const SYNTHETIC_USER_MESSAGE_SOURCES = [
   "subagent",
   "subagent_message",
   "todo_reminder",
+  // ToolSearch 的目录变化公告：模型可见、UI/transcript 隐藏。与提醒源同名，
+  // 冷恢复按 part.metadata.runtimeMessage 里的增量事实重建文案。
+  "tool_search_announcement",
   // 中枢直接启动已保存工作流时落的那条 user 消息的来源。
   // 它虽是 synthetic（GUI 用元数据画启动卡而非显示文本），语义上却是用户真实动作：
   // origin=real_user、kind=user_prompt，与其余「运行时注入的提醒」类来源不同档。
@@ -481,6 +484,11 @@ export interface AttachmentStorageMetadata {
   storageKind?: "inline" | "artifact" | "local_ref" | "remote_ref" | "metadata_only";
   artifactUri?: string;
   originalUrl?: string;
+  /**
+   * 已发给模型的「按本地路径引用」说明原文。冷恢复时直接还原它，而不是重新读取文件或推测降级原因 ——
+   * 否则恢复出的历史前缀会与原始请求不同（附件错乱，上游 3.16.2 X4）。
+   */
+  pathReferenceText?: string;
   recoverability?: "provider_ready" | "rebuildable" | "preview_only" | "metadata_only" | "missing";
   preview?: {
     text?: string;
