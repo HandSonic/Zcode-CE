@@ -671,6 +671,77 @@ index 98c2bcd..389e1bd 100644
      outExtension: () => ({ js: ".cjs" }),
      define: createSharedDefines(),
      esbuildOptions(options) {
+diff --git a/packages/services/src/setting/settingService.ts b/packages/services/src/setting/settingService.ts
+index afa9f5d..dfcf69b 100644
+--- a/packages/services/src/setting/settingService.ts
++++ b/packages/services/src/setting/settingService.ts
+@@ -72,11 +72,13 @@ function buildCorruptSettingsBackupPath(settingsFile: string): string {
+ async function quarantineCorruptSettingsFile(settingsFile: string, error: unknown): Promise<void> {
+   const backupPath = buildCorruptSettingsBackupPath(settingsFile);
+   try {
+-    // 用户手动编辑或远端磁盘异常可能把 setting.json 写成非 JSON（例如 ":wq"）。
+-    // 如果只返回默认值不隔离坏文件，每次启动都会重复解析失败；这里保留备份后让后续 update 重建合法配置。
++    // 用户手动编辑、远端磁盘异常或 schema 漂移都可能让 setting.json 不可用。
++    // 只返回默认值而不隔离坏文件时，后续 update 会以「默认值 + 本次补丁」整份覆盖它，
++    // 用户其他偏好（recentProjects、展示名、附加目录等）随之丢失且无法恢复；
++    // 这里先把原文件整份改名保留为 .corrupt-<时间戳>，后续写入只能落到新文件。
+     maybeThrowInjectedFsFault({ operation: "rename", path: settingsFile });
+     await rename(settingsFile, backupPath);
+-    log("invalid settings json backed up:", backupPath, "error:", error);
++    log("invalid settings file backed up:", backupPath, "error:", error);
+   } catch (renameError) {
+     if (
+       renameError &&
+@@ -89,7 +91,7 @@ async function quarantineCorruptSettingsFile(settingsFile: string, error: unknow
+       log("invalid settings json already quarantined by another reader, returning defaults");
+       return;
+     }
+-    log("invalid settings json backup failed, returning defaults. error:", renameError);
++    throw new Error("Could not back up unreadable settings", { cause: renameError });
+   }
+ }
+
+@@ -113,7 +115,7 @@ interface ReadSettingsResult {
+   needsMigrationPersist: boolean;
+ }
+
+-async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
++async function readSettingsWithMeta({ forWrite = false } = {}): Promise<ReadSettingsResult> {
+   const settingsFile = getSettingsFile();
+   try {
+     // settingService.get() 会被 UI 和远程会话高频调用。
+@@ -146,8 +148,13 @@ async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
+     }
+     const result = appSettingsSchema.safeParse(migrateLegacyAccountConnectionSettings(rawValue));
+     if (!result.success) {
++      // 根因：schema 校验失败时只降级返回默认值、不隔离坏文件，紧接着的 update 会以
++      // 「默认值 + 本次补丁」原子覆盖原文件——用户改一个主题就丢掉 recentProjects、展示名、
++      // 附加目录等全部偏好，且没有任何备份。修法：与 JSON 解析失败走同一条隔离备份路径，
++      // 原文件整份改名保留，写入只能落到新文件。
++      await quarantineCorruptSettingsFile(settingsFile, result.error);
+       log(
+-        "read failed schema validation, returning defaults. error:",
++        "read failed schema validation, invalid settings file backed up, returning defaults. error:",
+         formatZodError(result.error),
+       );
+       return {
+@@ -174,6 +181,7 @@ async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
+       };
+     }
+
++    if (forWrite) throw err;
+     // 文件解析失败等异常兜底返回默认值
+     log("read failed, returning defaults. error:", err);
+     return {
+@@ -299,7 +307,7 @@ export function createSettingServiceWithMigrations(): {
+     async update(patch: Partial<AppSettings>, expectedAccountSettings): Promise<void> {
+       const runUpdate = async (shouldCommit: () => boolean, enterCommitPhase: () => void) => {
+         const validatedPatch = appSettingsPatchSchema.parse(normalizeSettingsPatch(patch));
+-        const current = await readSettings();
++        const { settings: current } = await readSettingsWithMeta({ forWrite: true });
+         if (expectedAccountSettings) {
+           // 账号查询期间用户可能已手动切换。必须在同一写队列内校验，不能靠调用方先读再写。
+           const expected = appSettingsPatchSchema.parse(expectedAccountSettings);
 diff --git a/packages/services/src/terminal/terminalService.ts b/packages/services/src/terminal/terminalService.ts
 index 3321201..94c4dfb 100644
 --- a/packages/services/src/terminal/terminalService.ts
@@ -749,6 +820,65 @@ index 0000000..19fb80c
 +    buildNumber,
 +  };
 +}
+diff --git a/packages/services/test/settingBackupFailure.test.ts b/packages/services/test/settingBackupFailure.test.ts
+new file mode 100644
+index 0000000..72732a7
+--- /dev/null
++++ b/packages/services/test/settingBackupFailure.test.ts
+@@ -0,0 +1,53 @@
++import assert from "node:assert/strict";
++import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { createFsFaultInjector, setFsFaultInjectorForTests } from "../src/fs/fsFaultInjection.js";
++import { createSettingService } from "../src/setting/settingService.js";
++
++test("配置备份失败时禁止覆盖旧设置，备份恢复后可以重试", async (t) => {
++  const home = await mkdtemp(join(tmpdir(), "win7-settings-backup-"));
++  const previousHome = process.env.ZCODE_DESKTOP_HOME_DIR;
++  process.env.ZCODE_DESKTOP_HOME_DIR = home;
++  t.after(async () => {
++    setFsFaultInjectorForTests(null);
++    if (previousHome === undefined) delete process.env.ZCODE_DESKTOP_HOME_DIR;
++    else process.env.ZCODE_DESKTOP_HOME_DIR = previousHome;
++    await rm(home, { recursive: true, force: true });
++  });
++  const directory = join(home, ".zcode", "v2");
++  const path = join(directory, "setting.json");
++  const oldSettings = JSON.stringify({
++    recentProjects: ["old-project"],
++    taskAutoArchiveOlderThanDays: "many",
++  });
++  await mkdir(directory, { recursive: true });
++  await writeFile(path, oldSettings);
++  const service = createSettingService();
++  setFsFaultInjectorForTests(
++    createFsFaultInjector([
++      {
++        id: "blocked-settings-backup",
++        code: "EPERM",
++        operations: ["rename"],
++        pathEndsWith: "/setting.json",
++        maxMatches: 1,
++      },
++    ]),
++  );
++
++  await assert.rejects(
++    service.update({ messageStreamShowReasoning: false }),
++    /back up unreadable settings/,
++  );
++  assert.equal(await readFile(path, "utf8"), oldSettings);
++
++  await service.update({ messageStreamShowReasoning: false });
++  const backups = (await readdir(directory)).filter((name) =>
++    name.startsWith("setting.json.corrupt-"),
++  );
++  assert.equal(backups.length, 1);
++  assert.equal(await readFile(join(directory, backups[0]!), "utf8"), oldSettings);
++  assert.equal((await service.get()).messageStreamShowReasoning, false);
++});
 diff --git a/packages/services/test/windowsPtyPolicy.test.ts b/packages/services/test/windowsPtyPolicy.test.ts
 new file mode 100644
 index 0000000..04d1ced
@@ -1012,10 +1142,10 @@ index 0000000..442c701
 +}
 diff --git a/scripts/smoke-win7-desktop.cjs b/scripts/smoke-win7-desktop.cjs
 new file mode 100644
-index 0000000..85bd865
+index 0000000..2367a7b
 --- /dev/null
 +++ b/scripts/smoke-win7-desktop.cjs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,125 @@
 +// 使用安装目录中的 EXE + ELECTRON_RUN_AS_NODE=1 执行，验证最终包而非开发依赖。
 +const assert = require("node:assert/strict");
 +const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
@@ -1033,7 +1163,15 @@ index 0000000..85bd865
 +    assert.match(release(), /^6\.1\./, "Windows 7 required for --require-win7");
 +  const appRoot = dirname(process.execPath);
 +  const appRequire = createRequire(join(appRoot, "resources/app.asar/package.json"));
-+  assert.equal(appRequire("./package.json").zcodeWindows7, true);
++  const pkg = appRequire("./package.json");
++  assert.equal(pkg.zcodeWindows7, true);
++  if (process.env.ZCODE_WIN7_EXPECTED_VERSION) {
++    assert.equal(
++      pkg.version,
++      process.env.ZCODE_WIN7_EXPECTED_VERSION,
++      "Installed version mismatch",
++    );
++  }
 +  const preloadDirectory = join(appRoot, "resources/app.asar/out/preload");
 +  const preloadFiles = await readdir(preloadDirectory);
 +  assert.ok(preloadFiles.includes("index.cjs"), "Packaged desktop preload is missing");

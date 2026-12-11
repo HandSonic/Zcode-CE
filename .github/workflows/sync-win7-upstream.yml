@@ -147,13 +147,49 @@ jobs:
       - name: Install and verify final package
         shell: pwsh
         run: |
+          function Install-Win7Package([string] $installerPath, [string] $targetDirectory) {
+            $process = Start-Process -FilePath $installerPath -ArgumentList "/S /D=$targetDirectory" -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+            $exe = Join-Path $targetDirectory 'ZCode-CE.exe'
+            if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Installed executable is missing' }
+          }
+
+          $manifest = Get-Content -LiteralPath '.tmp/win7-release.json' -Raw | ConvertFrom-Json
           $installers = @(Get-ChildItem -LiteralPath './packages/desktop/dist-win7' -Filter '*-win7.exe' -File)
           if ($installers.Count -ne 1) { throw 'Expected one Win7 installer' }
           $installDir = Join-Path $env:RUNNER_TEMP 'win7-installed'
-          $install = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          $profiles = @{}
+          if ($manifest.upgradeFrom) {
+            $baseline = $manifest.upgradeFrom
+            $tag = [Uri]::EscapeDataString($baseline.tag)
+            $name = [Uri]::EscapeDataString($baseline.installerName)
+            $previous = Join-Path $env:RUNNER_TEMP 'win7-upgrade-base.exe'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$name" -OutFile $previous -TimeoutSec 300
+            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash.ToLowerInvariant() -cne $baseline.sha256) { throw 'Baseline installer checksum mismatch' }
+            Write-Host "Testing in-place upgrade from $($baseline.tag)"
+            Install-Win7Package $previous $installDir
+            $settingsDir = Join-Path $env:USERPROFILE '.zcode/v2'
+            New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+            $settings = Join-Path $settingsDir 'setting.json'
+            if (!(Test-Path -LiteralPath $settings)) {
+              @{ recentProjects = @('C:/win7-upgrade-fixture'); messageStreamShowReasoning = $false } | ConvertTo-Json | Set-Content -LiteralPath $settings
+            }
+            $profiles[$settings] = (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
+            foreach ($root in @((Join-Path $env:APPDATA 'ZCode-CE'), (Join-Path $env:USERPROFILE '.zcode/cli/db'))) {
+              New-Item -ItemType Directory -Path $root -Force | Out-Null
+              $file = Join-Path $root "win7-upgrade-$env:GITHUB_RUN_ID.json"
+              @{ source = $baseline.tag; directory = $root } | ConvertTo-Json | Set-Content -LiteralPath $file
+              $profiles[$file] = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            }
+          }
+
+          Install-Win7Package $installers[0].FullName $installDir
+          foreach ($file in $profiles.Keys) {
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -cne $profiles[$file]) { throw "Upgrade changed profile data: $file" }
+          }
+          $env:ZCODE_WIN7_EXPECTED_VERSION = $manifest.packageVersion
           $exe = Join-Path $installDir 'ZCode-CE.exe'
-          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Installed executable is missing' }
           node scripts/run-win7-smoke.mjs "$exe"
       - uses: actions/upload-artifact@v4
         with:
