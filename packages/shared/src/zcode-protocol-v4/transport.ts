@@ -336,6 +336,9 @@ export const V4_METHODS = {
   controllerResync: "v4/controller/resync",
   controllerUnsubscribe: "v4/controller/unsubscribe",
   conversationSubscribe: "v4/conversation/subscribe",
+  // 按明确 ID 查持久事实（exists/deleted + 摘要）：只读、无状态、超时重发安全，
+  // 且绝不创建/恢复运行实例（见 sessions-index.ts 的 reconcile params/result schema）。
+  sessionsIndexReconcile: "v4/sessionsIndex/reconcile",
   conversationResync: "v4/conversation/resync",
   conversationUnsubscribe: "v4/conversation/unsubscribe",
   // 行分页 query（rows/range）：只读、无状态、超时重发安全。
@@ -429,6 +432,9 @@ export const v4ConversationSubscribeParamsSchema = subscribeParamsSchema.extend(
   legacyTaskIds: z.array(z.string().min(1)).max(MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE).optional(),
   // 仅供 host→CLI cold resume 使用；live conversation 不消费该 hint。
   resumeThoughtLevel: z.string().trim().min(1).optional(),
+  // X16：冷恢复触发 runtime materialization 时由可信 host 下发（X16/Y19——恢复后附加目录
+  // 不能丢）。live 会话不消费：附加目录只在创建/恢复时进入 runtime。
+  additionalDirectories: z.array(z.string().trim().min(1)).max(256).optional(),
   /**
    * 这条订阅收不收 `workflowRun.*` 键级增量。与 `clientMode` 同族：由可信 host 从该连接的
    * clientHello 注入，面向 UI 的 subscribe 选不了它——一个客户端能不能认得增量是连接的事实，

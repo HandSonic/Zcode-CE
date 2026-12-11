@@ -6,6 +6,9 @@ import type { ZCodeProvider } from "./zcode-task-types-core.js";
 import type { WorkspacePurpose } from "./workspacePurpose.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
 import type { DangerousCommandPolicy } from "./dangerousCommands.js";
+import type { WorkspaceAdditionalDirectories } from "./workspaceAdditionalDirectories.js";
+import type { AppToolSearchMode } from "./toolSearch.js";
+import type { WorkspaceDisplayNames } from "./workspaceProjectView.js";
 
 // ── Domain types ──
 
@@ -356,6 +359,28 @@ export interface AppSettings {
   lastActiveTabIndex?: number;
   /** 每个 workspace 的最后活跃 taskId，下次打开自动恢复 */
   lastActiveTaskByWorkspace?: Record<string, string>;
+  /**
+   * 每个工作区的「附加目录」（X16）：键 = workspaceKey（`workspaceIdentity?.trim() || workspacePath`）。
+   *
+   * 语义：新建会话时随 v4 `createSession` 一次性进入 runtime（环境 prompt、技能/命令/子代理根），
+   * 只对之后新建的会话生效；已运行的会话不重新读取，改动也不重建已有会话。
+   * 缺席 / 空表 / 空列表都等价于「该工作区没有附加目录」（见 workspaceAdditionalDirectories.ts
+   * 的归一化：去空白、去空串、去重、每个工作区 ≤256）。
+   */
+  workspaceAdditionalDirectories?: WorkspaceAdditionalDirectories;
+  /**
+   * 每个工作区的展示名（B′ 项目投影）：键 = workspaceKey，值 = 用户覆盖的显示名称。
+   *
+   * 只影响本机展示（侧栏/标题），不写入路径、不参与身份判定；缺席 = 用路径末段。
+   * 写入按单键补丁合并（空串 = 删除该键），与附加目录同一套并发语义。
+   */
+  workspaceDisplayNames?: WorkspaceDisplayNames;
+  /**
+   * 工具搜索模式（F14）：off / auto / native / local。缺席 = off（与引入前行为一致）。
+   * 与 CLI contracts 的 ToolSearchMode 同词表；Host 在会话创建/恢复时经 runtime preferences
+   * 下发给 CLI，已运行会话不重新读取。
+   */
+  toolSearchMode?: AppToolSearchMode;
   /** 数据目录的根路径（替代 homedir），默认为 os.homedir()；.zcode/v2 后缀不变 */
   dataBaseDir?: string;
   /** 自动更新安装完成后，等待首次启动展示的版本说明 */

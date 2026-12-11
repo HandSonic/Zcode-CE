@@ -314,15 +314,15 @@ Original copyright, license and NOTICE text is retained below. Identical text is
 
 - @mermaid-js/parser@1.1.0 — MIT
 
-- @modelcontextprotocol/client@2.0.0 — MIT
+- @modelcontextprotocol/client@2.4.0 — Apache-2.0
 
-- @modelcontextprotocol/core@2.0.0 — MIT
+- @modelcontextprotocol/core@2.4.0 — Apache-2.0
 
-- @modelcontextprotocol/ext-apps@2.0.0 — MIT
+- @modelcontextprotocol/ext-apps@2.0.4 — MIT
 
-- @modelcontextprotocol/sdk@1.29.0 — MIT
+- @modelcontextprotocol/sdk@1.32.2 — MIT
 
-- @modelcontextprotocol/server@2.0.0 — MIT
+- @modelcontextprotocol/server@2.4.0 — Apache-2.0
 
 - @mswjs/interceptors@0.41.3 — MIT
 
@@ -2264,9 +2264,9 @@ Original copyright, license and NOTICE text is retained below. Identical text is
 
 - undici-types@7.19.2 — MIT
 
-- undici@6.24.1 — MIT
+- undici@6.29.1 — MIT
 
-- undici@7.25.0 — MIT
+- undici@7.30.1 — MIT
 
 - unicode-properties@1.4.1 — MIT
 
@@ -2607,6 +2607,10 @@ The original import revisions of copied components are not recorded in the curre
 - ZCode request-security-edition contract v3.15.1 (Z.ai) (Apache-2.0): packages/shared/src/request-security-edition/index.ts, packages/shared/src/request-security-edition/policy.ts, packages/shared/src/request-security-edition/verification-policy.ts. License reference: https://raw.githubusercontent.com/zai-org/ZCode/aac4755666d09fdcd70272fcf063c077a639015f/LICENSE. Original import revision: aac4755666d09fdcd70272fcf063c077a639015f.
 
 - ZCode workflow timeline A-prime render layer v3.15.1 (Z.ai) (Apache-2.0): packages/ui/src/app-shell/WorkflowActorSessionSidePane.tsx, packages/ui/src/app-shell/WorkflowArtifactSidePane.tsx, packages/ui/src/app-shell/WorkflowRunArtifactsSection.tsx, packages/ui/src/app-shell/WorkflowRunDirectorySidePane.tsx, packages/ui/src/app-shell/WorkflowRunFillFrames.tsx, packages/ui/src/app-shell/WorkflowRunHoleParts.tsx, packages/ui/src/app-shell/workflowRunPanel.ts, packages/ui/src/app-shell/WorkflowRunPaneSaveSlots.tsx, packages/ui/src/app-shell/WorkflowRunPhaseList.tsx, packages/ui/src/app-shell/WorkflowRunPhasePills.tsx, packages/ui/src/app-shell/WorkflowRunQuestionRow.tsx, packages/ui/src/app-shell/workflowRunQuestions.ts, packages/ui/src/app-shell/WorkflowRunSectionToggle.tsx, packages/ui/src/app-shell/WorkflowRunSidePaneSections.tsx, packages/ui/src/app-shell/WorkflowRunSidePane.tsx, packages/ui/src/app-shell/WorkflowRunSpineParts.tsx, packages/ui/src/app-shell/workflowRunSpine.ts, packages/ui/src/app-shell/workflowRunThrottle.ts, packages/ui/src/app-shell/WorkflowWorkspaceCard.tsx, packages/ui/src/app-shell/workflowWorkspaceLogbook.ts, packages/ui/src/app-shell/WorkflowWorkspacePeek.tsx, packages/ui/src/app-shell/workflowWorkspaceTranscript.ts, packages/ui/src/app-shell/WorkspaceShellLayout.tsx, packages/ui/src/components/workflow-timeline/draft-scan.ts, packages/ui/src/components/workflow-timeline/roster-model.ts, packages/ui/src/components/workflow-timeline/stage-lamps.ts, packages/ui/src/components/workflow-timeline/station-observation.ts, packages/ui/src/components/workflow-timeline/timeline-bands.ts, packages/ui/src/components/workflow-timeline/timeline-cache.ts, packages/ui/src/components/workflow-timeline/timeline-frames.ts, packages/ui/src/components/workflow-timeline/timeline-geometry.ts, packages/ui/src/components/workflow-timeline/timeline-holes.ts, packages/ui/src/components/workflow-timeline/timeline-ledge.ts, packages/ui/src/components/workflow-timeline/timeline-model.ts, packages/ui/src/components/workflow-timeline/timeline-pill-activity.ts, packages/ui/src/components/workflow-timeline/timeline-summary.ts, packages/ui/src/components/workflow-timeline/use-fill-growth.ts, packages/ui/src/components/workflow-timeline/use-timeline-viewport.ts, packages/ui/src/components/workflow-timeline/use-typewriter.ts, packages/ui/src/components/workflow-timeline/useWorkflowSettingsModelChoices.ts, packages/ui/src/components/workflow-timeline/WorkflowArtifactIndex.tsx, packages/ui/src/components/workflow-timeline/WorkflowArtifactPill.tsx, packages/ui/src/components/workflow-timeline/WorkflowArtifactRow.tsx, packages/ui/src/components/workflow-timeline/WorkflowArtifactStrip.tsx, packages/ui/src/components/workflow-timeline/WorkflowArtifactTile.tsx, packages/ui/src/components/workflow-timeline/WorkflowAskSettingsLines.tsx, packages/ui/src/components/workflow-timeline/WorkflowAskSettingsParts.tsx, packages/ui/src/components/workflow-timeline/workflowAskSettings.ts, packages/ui/src/components/workflow-timeline/WorkflowCardChrome.tsx, packages/ui/src/components/workflow-timeline/WorkflowCompletionArtifacts.tsx, packages/ui/src/components/workflow-timeline/WorkflowCompletionCard.tsx, packages/ui/src/components/workflow-timeline/WorkflowHoleParts.tsx, packages/ui/src/components/workflow-timeline/WorkflowMoreRow.tsx, packages/ui/src/components/workflow-timeline/WorkflowRoll.tsx, packages/ui/src/components/workflow-timeline/WorkflowRunDigest.tsx, packages/ui/src/components/workflow-timeline/WorkflowRunSaveControls.tsx, packages/ui/src/components/workflow-timeline/workflowRunSave.ts, packages/ui/src/components/workflow-timeline/WorkflowRunSettingsFields.tsx, packages/ui/src/components/workflow-timeline/WorkflowRunSettingsPopover.tsx, packages/ui/src/components/workflow-timeline/workflowRunSettings.ts, packages/ui/src/components/workflow-timeline/WorkflowSaveFields.tsx, packages/ui/src/components/workflow-timeline/WorkflowSavePopover.tsx, packages/ui/src/components/workflow-timeline/WorkflowStreamChevrons.tsx, packages/ui/src/components/workflow-timeline/WorkflowTimelineArcs.tsx, packages/ui/src/components/workflow-timeline/WorkflowTimelineFills.tsx, packages/ui/src/components/workflow-timeline/WorkflowTimelineLedge.tsx, packages/ui/src/components/workflow-timeline/WorkflowTimelineTracks.tsx, packages/ui/src/components/workflow-timeline/WorkflowTimeline.tsx, packages/ui/src/components/workflow-timeline/WorkflowTruncatedNotice.tsx, packages/ui/src/lib/workflowToolNames.ts, packages/ui/src/ToolCallBlocks/renderers/createWorkflowHoleInput.ts, packages/ui/src/ToolCallBlocks/renderers/createWorkflowInput.ts, packages/ui/src/v4/ConversationRowView.tsx, packages/ui/src/v4/workflowRunCardJoin.ts. License reference: https://raw.githubusercontent.com/zai-org/ZCode/aac4755666d09fdcd70272fcf063c077a639015f/LICENSE. Original import revision: aac4755666d09fdcd70272fcf063c077a639015f.
+
+- ZCode bot group/topic conversation UI v3.16.2 (Z.ai) (Apache-2.0): packages/ui/src/v4/BotGroupSourceLabel.tsx, packages/ui/src/v4/BotGroupDeliveryAction.tsx, packages/ui/src/v4/BotTopicPreparation.tsx, packages/ui/src/v4/botGroupDeliveryContext.ts, packages/ui/src/v4/BotGroupMemberNamesContext.ts, packages/ui/src/v4/topicPreparationRenderUnits.ts, packages/ui/src/v4/ConversationUserInputBubble.tsx, packages/ui/src/v4/ConversationRowView.tsx, packages/ui/src/v4/ConversationTurnGroup.tsx, packages/ui/src/v4/ConversationTimeline.tsx, packages/ui/src/v4/SessionPane.tsx, packages/ui/src/v4/ConversationQueuePanel.tsx, packages/ui/src/v4/ConversationUserInputBody.tsx, packages/ui/src/i18n/locales/zh-CN.ts, packages/ui/src/i18n/locales/en-US.ts. License reference: https://raw.githubusercontent.com/zai-org/ZCode/3c5b227649371507ddc4eb46ac5133afe6db1cab/LICENSE. Original import revision: 3c5b227649371507ddc4eb46ac5133afe6db1cab.
+
+- ZCode tool search contract & core v3.16.2 (Z.ai) (Apache-2.0): apps/zcode-cli/packages/contracts/src/tools/tool-search.ts, apps/zcode-cli/packages/contracts/src/tools/deferred-tool-call.ts, apps/zcode-cli/packages/core/src/tool/search/search.ts, apps/zcode-cli/packages/core/src/tool/search/description.ts, apps/zcode-cli/packages/core/src/tool/search/history.ts, apps/zcode-cli/packages/core/src/tool/search/local-projection.ts, apps/zcode-cli/packages/core/src/tool/search/exposure.ts, apps/zcode-cli/packages/core/src/tool/deferred-call.ts, apps/zcode-cli/packages/core/src/tool/handlers/tool-search.ts, apps/zcode-cli/packages/core/src/tool/handlers/deferred-tool-call.ts, apps/zcode-cli/packages/core/src/agent/tool-search-hydration.ts, apps/zcode-cli/packages/adapters/src/model/tool-search.ts, apps/zcode-cli/packages/cli/src/tool-search-flag.ts. License reference: https://raw.githubusercontent.com/zai-org/ZCode/3c5b227649371507ddc4eb46ac5133afe6db1cab/LICENSE. Original import revision: 3c5b227649371507ddc4eb46ac5133afe6db1cab.
 
 Fig autocomplete source carries the repository's MIT license; the generated registry records npm @withfig/autocomplete@2.692.3 metadata as ISC. The original source MIT notice is retained below.
 
@@ -3955,9 +3959,9 @@ SOFTWARE.
 
 - ts-dedent@2.2.0: README.md (license section)
 
-- undici@6.24.1: README.md (license section)
+- undici@6.29.1: README.md (license section)
 
-- undici@7.25.0: README.md (license section)
+- undici@7.30.1: README.md (license section)
 
 - unicode-properties@1.4.1: readme.md (license section)
 
@@ -4719,13 +4723,13 @@ SOFTWARE.
 
 ### Notice 0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a
 
-- @modelcontextprotocol/client@2.0.0: LICENSE
+- @modelcontextprotocol/client@2.4.0: LICENSE
 
-- @modelcontextprotocol/core@2.0.0: LICENSE
+- @modelcontextprotocol/core@2.4.0: LICENSE
 
-- @modelcontextprotocol/ext-apps@2.0.0: LICENSE
+- @modelcontextprotocol/ext-apps@2.0.4: LICENSE
 
-- @modelcontextprotocol/server@2.0.0: LICENSE
+- @modelcontextprotocol/server@2.4.0: LICENSE
 
 
 
@@ -4951,7 +4955,7 @@ the full license text.
 
 ### Notice 5e13dbbc1d120fc2a03cecde7c91424ae2d7de11b63d58ded2f4431e261ee50d
 
-- @modelcontextprotocol/sdk@1.29.0: LICENSE
+- @modelcontextprotocol/sdk@1.32.2: LICENSE
 
 
 
@@ -4982,7 +4986,7 @@ SOFTWARE.
 
 ### Notice fde378dc2165c395ec906b2fc84fad5e80f79c9664b70d30e0fd4073f2d3f58d
 
-- @modelcontextprotocol/sdk@1.29.0: README.md (license section)
+- @modelcontextprotocol/sdk@1.32.2: README.md (license section)
 
 
 
@@ -37556,9 +37560,9 @@ ISC
 
 - undici-types@7.19.2: LICENSE
 
-- undici@6.24.1: LICENSE
+- undici@6.29.1: LICENSE
 
-- undici@7.25.0: LICENSE
+- undici@7.30.1: LICENSE
 
 
 
@@ -37589,9 +37593,9 @@ SOFTWARE.
 
 ### Notice a21d6c8d3fc631198b97e57584697f7f9c37805c71c6cf9a12e4442b40394b88
 
-- undici@6.24.1: lib/web/fetch/LICENSE
+- undici@6.29.1: lib/web/fetch/LICENSE
 
-- undici@7.25.0: lib/web/fetch/LICENSE
+- undici@7.30.1: lib/web/fetch/LICENSE
 
 
 
@@ -40941,6 +40945,10 @@ SOFTWARE.
 - ZCode request-security-edition contract v3.15.1 (Z.ai): https://raw.githubusercontent.com/zai-org/ZCode/aac4755666d09fdcd70272fcf063c077a639015f/LICENSE
 
 - ZCode workflow timeline A-prime render layer v3.15.1 (Z.ai): https://raw.githubusercontent.com/zai-org/ZCode/aac4755666d09fdcd70272fcf063c077a639015f/LICENSE
+
+- ZCode bot group/topic conversation UI v3.16.2 (Z.ai): https://raw.githubusercontent.com/zai-org/ZCode/3c5b227649371507ddc4eb46ac5133afe6db1cab/LICENSE
+
+- ZCode tool search contract & core v3.16.2 (Z.ai): https://raw.githubusercontent.com/zai-org/ZCode/3c5b227649371507ddc4eb46ac5133afe6db1cab/LICENSE
 
 
 

@@ -1,9 +1,5 @@
 # ZCode-CE
 
-Experimental Windows 7 SP1 x64 desktop build: `pnpm bundle:desktop:win7`.
-Uses a pinned third-party Electron runtime; Windows 7 hardware validation is pending.
-See [build instructions and acceptance criteria](docs/development/windows7-desktop.md).
-
 <div align="center">
   <img src="public/logo/icons/1024x1024.png" alt="ZCode-CE" width="128" height="128" />
 </div>
@@ -21,6 +17,8 @@ ZCode-CE is the **open-source community edition** of the ZCode AI coding workben
 ## About this project
 
 ZCode-CE is built on [zai-org/ZCode](https://github.com/zai-org/ZCode) (Apache-2.0), for users who want **full control over their own development environment**. **Community contributions are welcome** — whether it's feature development, issue reports, or documentation improvements.
+
+**Current release `3.16.3-ce.1`**: the code baseline is a per-feature port of upstream open-source `3.16.2` (`3c5b2276`); the version number follows official closed-source `3.16.3` (3.16.3 is not open-source). Per-item status is in [Upstream sync](docs/development/upstream-sync.md); release changes are in [Releases](https://github.com/Zcode-CE/Zcode-CE/releases).
 
 Seven differences from the official distribution:
 

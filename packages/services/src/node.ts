@@ -12,6 +12,7 @@ import { getAppConfigDir as resolveAppConfigDir } from "./paths.js";
 import {
   buildLocalMediaPreviewUrl,
   isProviderProvisioningAccountCredentialKey,
+  resolveWorkspaceAdditionalDirectories as resolveWorkspaceAdditionalDirectoriesSetting,
   type ProviderProvisioningTrigger,
 } from "@zcode/shared";
 
@@ -2366,6 +2367,8 @@ export function createLocalServices(options: {
                 settings.askUserQuestionAutoResolutionEnabled !== false,
               nativeSearchEnhancementsEnabled: settings.nativeSearchEnhancementsEnabled !== false,
               memoryEnabled: settings.memoryEnabled === true,
+              // F14：工具搜索模式随 runtime-materialization 下发；缺席（老配置）= off。
+              ...(settings.toolSearchMode ? { toolSearchMode: settings.toolSearchMode } : {}),
               modelContextBudgetStrategy,
               // 工具与权限页的危险命令策略。缺席即严格（CLI 侧解释），所以这里原样透传
               // undefined 而不是补一份默认值 —— 补默认值会让"用户没配过"与"用户显式选了严格"
@@ -2377,6 +2380,16 @@ export function createLocalServices(options: {
                 ? { integratedTerminalShell: settings.integratedTerminalShell }
                 : {}),
             };
+          },
+          // X16：冷恢复订阅按工作区下发附加目录；与 composer/中枢同一份设置来源。
+          // desktop-attached-remote 不注入：远端 Host 自己持有设置，本地路径对远端无意义。
+          resolveWorkspaceAdditionalDirectories: async (workspaceKey: string) => {
+            const settings = await settingService.get();
+            const list = resolveWorkspaceAdditionalDirectoriesSetting(
+              settings.workspaceAdditionalDirectories,
+              workspaceKey,
+            );
+            return list.length > 0 ? list : undefined;
           },
         }),
   });

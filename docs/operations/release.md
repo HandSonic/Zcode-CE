@@ -13,7 +13,7 @@ macOS 客户端**不检查更新**：未签名包不具备自动更新链路所�
 在 darwin 保持关闭。客户端在 darwin 打包态显式跳过更新检查（不发起请求、不报错），菜单
 「检查更新」会给出确定性提示并引导从 GitHub Releases 下载新版本；开发态调试与配置了更新源
 覆盖（自建 feed / 镜像）的 macOS 部署不受此限制。设计与测试见
-[136-darwin-auto-update-skip](../development/136-darwin-auto-update-skip.md)。
+[136-darwin-auto-update-skip](../../.local/reports/engineering/darwin-auto-update-skip.md)。
 
 ## 版本号
 
@@ -206,16 +206,27 @@ pnpm licenses:notices   # 重新生成 THIRD-PARTY-NOTICES.md 与 third-party/in
 
 ### 2. 本地预检
 
-发布前至少确认这几项通过。**前四项 CI 也会跑**（`ci.yml` 的 verify job），本地先跑能省一轮往返；
-**最后一项 `pnpm licenses:check` CI 刻意不跑，只有本地手动跑这一条路**：
+发布前至少确认这几项通过。**除 `licenses:check` 外 CI 也会跑**（`ci.yml` 的 verify job），本地先跑能省一轮往返；
+**`pnpm licenses:check` CI 刻意不跑，只有本地手动跑这一条路**：
 
 ```bash
 pnpm fmt:check
 pnpm lint
 pnpm typecheck
+pnpm typecheck:cli   # CLI 五个包是独立 tsc 工程，不并入根 typecheck
 pnpm test
+pnpm architecture:check --changed
 pnpm licenses:check   # ⚠️ CI 不跑这一项，必须本地手动跑
 ```
+
+本机发包链验证（可选，推荐在改过 desktop/main/preload 或依赖后跑一次；Linux 上只产出 Linux 四件套）：
+
+```bash
+pnpm bundle:desktop --os linux --arch x64
+```
+
+它同时执行运行时资产准备、构建、electron-builder 打包、产物校验与体积审计；**GUI 交互仍需人工** ——
+本机无显示会话时只能验证「解包版 main 启动 + 窗口创建 + host/agent ready」的日志，不能替代目视与点击。
 
 > **为什么 `licenses:check` 不进 CI**：它比对的平台包集合与 runner 平台相关，在 CI 环境会因平台差异
 > 产生与改动无关的失败（`.github/workflows/ci.yml` 里那行注释写的就是这个理由；`release.yml` 同样没有它）。
@@ -364,7 +375,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 
 ### 只写「改了什么 + 影响」，不写「为什么」
 
-「为什么这么改」属于**开发日志**（`.reverse/` 下的分析报告、commit message），不属于发版说明，
+「为什么这么改」属于**开发日志**（`.local/` 下的分析报告、commit message），不属于发版说明，
 **也不要在正文里链接它们** —— 那个目录本地忽略、不入库，对读者是死链。
 发版说明里出现大段背景与推理，会把用户真正要看的「改动与影响」淹掉。
 
@@ -444,7 +455,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 - `已跟进`：本版已吸收；
 - `未跟进（有意）`：**上游有、我们决定不要或排后** —— 必须给一句原因；
 - `部分跟进`：只做了一部分，**必须写清剩下什么**；
-- `不适用`：**查过、上游也没有**（例如云 relay、配对服务器、移动壳）—— 这一档是**防止后人重复怀疑**的记录。
+- `不适用`：**查过、上游也没有**（例如官方云端运营活动、中继服务端；relay 客户端与 Android 壳随上游开源树分发，属另一档）—— 这一档是**防止后人重复怀疑**的记录。
 
 ### 两条边界
 
@@ -464,7 +475,7 @@ Release 必须包含**安装包 + 更新清单 + 差分块**，三者缺一会�
 ### 每次上游发布后的动作
 
 1. `git fetch upstream --tags`，算 fork 点与领先/落后（命令见台账的「基线」节）；
-2. 按区域做差异分析（协议族 → 能力 → 口吻），**结论先落 `.reverse/` 报告再改代码**；
+2. 按区域做差异分析（协议族 → 能力 → 口吻），**结论先落 `.local/` 报告再改代码**；
 3. 把本版要跟的项写进 release notes 的「同步上游」，把全部项写进台账；
 4. **逆向时代的结论要回头复核**：有源码后逐条确认（当前结论形态见上游同步台账的「源码复核后确认的形态」一节）。
 

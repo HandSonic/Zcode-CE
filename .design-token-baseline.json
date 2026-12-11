@@ -1,0 +1,113 @@
+{
+  "total": 62,
+  "files": {
+    "packages/ui/src/ChatErrorBanner.tsx": {
+      "size": 0,
+      "color": 2
+    },
+    "packages/ui/src/ConfirmDialog.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/SettingsPage.tsx": {
+      "size": 2,
+      "color": 0
+    },
+    "packages/ui/src/WelcomeScreen.tsx": {
+      "size": 1,
+      "color": 1
+    },
+    "packages/ui/src/components/ai-elements/attachments.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/components/ui/alert-dialog.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/components/ui/dialog.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/gen-ui/components/GenUiCard.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/highspeed/HighspeedShareNoticeCard.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/onboarding/OnboardingFlowParts.tsx": {
+      "size": 1,
+      "color": 0
+    },
+    "packages/ui/src/onboarding/OnboardingWelcomeAsciiVisual.tsx": {
+      "size": 1,
+      "color": 0
+    },
+    "packages/ui/src/onboarding/OnboardingWelcomeView.tsx": {
+      "size": 1,
+      "color": 1
+    },
+    "packages/ui/src/openWorkspacePageThemeHero.tsx": {
+      "size": 0,
+      "color": 8
+    },
+    "packages/ui/src/root/RootStartupLoading.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/settings/AutomationEditView.tsx": {
+      "size": 0,
+      "color": 10
+    },
+    "packages/ui/src/settings/OffPeakEditActionsMenu.tsx": {
+      "size": 0,
+      "color": 2
+    },
+    "packages/ui/src/settings/OffPeakEditView.tsx": {
+      "size": 0,
+      "color": 1
+    },
+    "packages/ui/src/settings/OffPeakHistoryTab.tsx": {
+      "size": 0,
+      "color": 2
+    },
+    "packages/ui/src/settings/OffPeakTaskList.tsx": {
+      "size": 0,
+      "color": 3
+    },
+    "packages/ui/src/settings/PluginStoreDetailView.tsx": {
+      "size": 1,
+      "color": 6
+    },
+    "packages/ui/src/settings/PluginStorePage.tsx": {
+      "size": 2,
+      "color": 0
+    },
+    "packages/ui/src/settings/model-provider-section/Detail.tsx": {
+      "size": 1,
+      "color": 1
+    },
+    "packages/ui/src/settings/model-provider-section/StartPlanCard.tsx": {
+      "size": 1,
+      "color": 0
+    },
+    "packages/ui/src/v4/ConversationComposer.tsx": {
+      "size": 1,
+      "color": 0
+    },
+    "packages/ui/src/v4/ConversationDraftEmptyState.tsx": {
+      "size": 1,
+      "color": 0
+    },
+    "packages/ui/src/v4/ConversationTurnGroup.tsx": {
+      "size": 0,
+      "color": 4
+    },
+    "packages/ui/src/v4/V4UserInputDialog.tsx": {
+      "size": 0,
+      "color": 1
+    }
+  }
+}
