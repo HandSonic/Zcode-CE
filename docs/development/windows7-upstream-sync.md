@@ -16,10 +16,13 @@
 不得改成构建 main、忽略补丁冲突或静默缺失 Win7 修改。
 补丁基线与首次生成来源记录在 `config/windows7-release.json`；补丁是独立维护的应用改动，
 不会把维护分支随后新增的上游未发布代码带进旧 Release。
+Electron 打包配置沿用正式 tag 的常规版本设置。Win7 使用独立的运行时覆盖项，优先于该设置。
 
 `.github/workflows/**` 属于 fork 控制面，候选保留控制提交中的版本；除此之外不混入维护分支应用源码。
 候选只有可信控制提交作为父提交，tree 则来自 Release+Win7 补丁；上游 tag SHA 单独写入清单。
 这样 GitHub Token 不需要取得上游 workflow 的写权限，也不会把未受信任的上游 workflow 用作发布控制代码。
+只读 Linux 验证使用同一上游提交的 workflow 文件验证源码中的工作流契约；这些文件只还原到验证工作树，
+发布候选的提交和实际运行的 workflow 仍来自上述流程。
 候选的 package.json.version 必须等于 tag 去掉 v 前缀的版本，安装包保留该上游版本号及 win7 文件名标记。
 
 ## 自动适配的边界

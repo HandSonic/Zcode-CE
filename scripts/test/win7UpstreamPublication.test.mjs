@@ -359,6 +359,12 @@ test("写权限 job 等待两套验证，执行可信控制代码；候选只在
       false,
     );
   }
+  assert.equal(workflow.jobs.prepare.outputs.upstreamSha, "${{ steps.sync.outputs.upstreamSha }}");
+  const restoreWorkflows = workflow.jobs.verify.steps.find((step) =>
+    step.run?.includes("git restore"),
+  );
+  assert.equal(restoreWorkflows?.env.UPSTREAM_SHA, "${{ needs.prepare.outputs.upstreamSha }}");
+  assert.match(restoreWorkflows.run, /git restore --source="\$UPSTREAM_SHA" --worktree/);
   for (const name of ["prepare", "publish"])
     assert.equal(
       workflow.jobs[name].steps.find((step) => step.uses?.startsWith("actions/setup-node@"))?.with[

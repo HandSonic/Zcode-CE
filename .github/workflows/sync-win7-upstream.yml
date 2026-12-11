@@ -36,6 +36,7 @@ jobs:
       changed: ${{ steps.sync.outputs.changed }}
       controllerSha: ${{ steps.sync.outputs.controllerSha }}
       upstreamTag: ${{ steps.sync.outputs.upstreamTag }}
+      upstreamSha: ${{ steps.sync.outputs.upstreamSha }}
       outputTag: ${{ steps.sync.outputs.outputTag }}
       candidateSha: ${{ steps.sync.outputs.candidateSha }}
       controlBranch: ${{ steps.sync.outputs.controlBranch }}
@@ -88,6 +89,13 @@ jobs:
           git fetch .tmp/win7-upstream.bundle refs/heads/win7-upstream-candidate
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
           git checkout --detach "$CANDIDATE"
+      - name: Restore upstream workflow files for source tests
+        env:
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstreamSha }}
+        run: |
+          git fetch --no-tags https://github.com/Zcode-CE/Zcode-CE.git "$UPSTREAM_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_SHA"
+          git restore --source="$UPSTREAM_SHA" --worktree -- .github/workflows
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v5
         with:

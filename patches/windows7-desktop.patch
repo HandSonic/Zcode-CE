@@ -23,7 +23,7 @@ index 3cbfac7..1c8c62c 100644
      "fmt:check": "oxfmt --check",
      "knip": "knip",
 diff --git a/packages/desktop/electron-builder.config.js b/packages/desktop/electron-builder.config.js
-index 76a2fbd..c802da1 100644
+index 76a2fbd..bfcc5d3 100644
 --- a/packages/desktop/electron-builder.config.js
 +++ b/packages/desktop/electron-builder.config.js
 @@ -16,6 +16,12 @@ import {
@@ -65,16 +65,14 @@ index 76a2fbd..c802da1 100644
      homepage: "https://zcode.z.ai",
      author: {
        name: "ZCode",
-@@ -513,7 +522,8 @@ export default {
-   // pnpm workspace + semver range（如 ^41.0.3）下，electron-builder
-   // 有时无法从依赖树里稳定推导出 Electron 版本，导致 bundle 直接中断。
-   // 显式写死当前桌面端使用的 Electron 版本，避免打包阶段再做不可靠的猜测。
--  electronVersion: "41.0.3",
-+  electronVersion: desktopElectronVersion,
+@@ -520,6 +529,7 @@ export default {
+     // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
+     mirror: resolveElectronDownloadMirror(),
+   },
 +  ...windows7BuilderOptions,
-   electronDownload: {
-     // ELECTRON_MIRROR 是 @electron/get 的全局环境变量，会覆盖 dmg-builder 等
-     // generic artifact 自己传入的 mirrorOptions，导致 builder 辅助包被错误拼到 Electron runtime 镜像目录。
+   productName: desktopProductIdentity.productName,
+   directories: {
+     // macOS arm64/x64 CI 可能共享同一个 checkout 并行打包。
 @@ -581,8 +591,15 @@ export default {
          ? resolve(context.appOutDir, framework.distMacOsAppName, "Contents", "Resources")
          : resolve(context.appOutDir, "resources");
@@ -572,17 +570,17 @@ index 98c2bcd..82e1710 100644
      __ZCODE_COMMIT__: JSON.stringify(buildMetadata.buildCommitId),
      __ZCODE_BUILD_TIME__: JSON.stringify(buildMetadata.buildTime),
 diff --git a/packages/services/src/terminal/terminalService.ts b/packages/services/src/terminal/terminalService.ts
-index 3321201..665ea88 100644
+index 3321201..94c4dfb 100644
 --- a/packages/services/src/terminal/terminalService.ts
 +++ b/packages/services/src/terminal/terminalService.ts
-@@ -14,6 +14,7 @@ import {
+@@ -13,6 +13,7 @@ import {
+ } from "./terminalProfile.js";
  import { registerMemoryDiagnosticsProvider } from "#src/memoryDiagnostics.js";
  import { createServiceLogger } from "#src/logger/serviceLogger.js";
- import { assertLocalTerminalNativeSupported, type LocalLibcSnapshot } from "./localLibcSupport.js";
 +import { resolveWindowsPtyPolicy } from "./windowsPtyPolicy.js";
+ import { assertLocalTerminalNativeSupported, type LocalLibcSnapshot } from "./localLibcSupport.js";
  
  const require = createRequire(import.meta.url);
- type NodePtyModule = typeof import("node-pty");
 @@ -48,23 +49,13 @@ function getErrorMessage(error: unknown): string {
    return error instanceof Error ? error.message : String(error);
  }
