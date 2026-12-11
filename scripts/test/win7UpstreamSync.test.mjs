@@ -105,6 +105,7 @@ async function fixture(t) {
     upstreamTag,
     controllerSha,
     patchPath,
+    patchPaths: [patchPath],
     upstreamRef: `refs/tags/${upstreamTag}`,
     bundlePath: join(directory, "candidate.bundle"),
   };
@@ -237,6 +238,11 @@ test("手动构建从最近的已公开前序版本升级，跳过缺失和更�
   await git(f.cwd, "tag", "v1.2.2", f.upstreamSha);
   await git(f.cwd, "remote", "add", "origin", f.cwd);
   await git(f.cwd, "config", `url.${f.cwd}.insteadOf`, `https://github.com/${upstream}.git`);
+  const backport = join(f.directory, "tag-specific.patch");
+  await writeFile(
+    backport,
+    "diff --git a/tag-fix.txt b/tag-fix.txt\nnew file mode 100644\n--- /dev/null\n+++ b/tag-fix.txt\n@@ -0,0 +1 @@\n+targeted repair\n",
+  );
   await put(
     f.cwd,
     "config/windows7-release.json",
@@ -244,6 +250,7 @@ test("手动构建从最近的已公开前序版本升级，跳过缺失和更�
       upstreamRepository: upstream,
       minimumPublishedAt: date(21),
       patchFile: f.patchPath,
+      releasePatches: { [f.upstreamTag]: backport },
     }),
   );
   const result = await prepareWin7Release({
@@ -259,7 +266,15 @@ test("手动构建从最近的已公开前序版本升级，跳过缺失和更�
     },
   });
   assert.equal(result.upstreamSha, f.upstreamSha);
+  assert.equal(await git(f.cwd, "show", `${result.candidateSha}:tag-fix.txt`), "targeted repair");
   const prepared = JSON.parse(await readFile(join(f.cwd, ".tmp/win7-release.json"), "utf8"));
+  assert.equal(
+    prepared.patchSha256,
+    createHash("sha256")
+      .update(await readFile(f.patchPath))
+      .update(await readFile(backport))
+      .digest("hex"),
+  );
   assert.deepEqual(prepared.upgradeFrom, {
     tag: "win7-v1.2.1",
     installerName: "ZCode-CE-1.2.1-win-x64-win7.exe",

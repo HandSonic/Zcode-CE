@@ -8,6 +8,8 @@ import {
   assertPublishedRelease,
   git,
   githubApi,
+  releasePatchDigest,
+  releasePatchPaths,
   releaseTagName,
   sourceMarker,
 } from "./sync-win7-upstream.mjs";
@@ -239,8 +241,10 @@ export async function publishWin7Release({
   await runGit(["check-ref-format", `refs/tags/${manifest.outputTag}`]);
   if ((await runGit(["rev-parse", "HEAD"])) !== manifest.controllerCommit)
     throw new Error("Publisher must execute from the trusted controller checkout");
+  const config = JSON.parse(await readFile(resolve(cwd, "config/windows7-release.json"), "utf8"));
   if (
-    digest(await readFile(resolve(cwd, "patches/windows7-desktop.patch"))) !== manifest.patchSha256
+    (await releasePatchDigest(releasePatchPaths(cwd, config, manifest.upstreamTag))) !==
+    manifest.patchSha256
   )
     throw new Error("Validated Win7 patch does not match the trusted controller");
   await runGit(["fetch", "--no-tags", resolve(cwd, ".tmp/win7-upstream.bundle"), CANDIDATE_REF]);
