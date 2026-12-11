@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   verifyWindows7Archive,
   prepareWindows7Archive,
   resolveWindows7BuilderOptions,
+  assertWindows7RipgrepPayload,
 } from "../scripts/windows7-runtime.mjs";
 
 const target = { os: "win32", arch: "x64" };
@@ -67,7 +68,6 @@ test("校验使用文件内容；拒绝损坏归档；失败下载不覆盖已�
 });
 
 test("Win7 归档必须提供完整 WinPTY 的三个原生文件", async () => {
-  const { mkdir } = await import("node:fs/promises");
   const { assertWindows7WinptyPayload } = await import("../scripts/windows7-runtime.mjs");
   const root = await mkdtemp(join(tmpdir(), "win7-pty-"));
   try {
@@ -78,6 +78,19 @@ test("Win7 归档必须提供完整 WinPTY 的三个原生文件", async () => {
       await writeFile(join(path, file), "fixture");
     }
     await assertWindows7WinptyPayload(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Win7 打包拒绝缺失或内容不符的 ripgrep", async () => {
+  const root = await mkdtemp(join(tmpdir(), "win7-ripgrep-"));
+  try {
+    const directory = join(root, "tools/ripgrep");
+    await mkdir(directory, { recursive: true });
+    await assert.rejects(assertWindows7RipgrepPayload(root), { code: "ENOENT" });
+    await writeFile(join(directory, "rg.exe"), "unexpected binary");
+    await assert.rejects(assertWindows7RipgrepPayload(root), /Packaged Win7 ripgrep SHA-256/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

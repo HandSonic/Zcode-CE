@@ -340,6 +340,7 @@ test("写权限 job 等待两套验证，执行可信控制代码；候选只在
   assert.deepEqual(workflow.jobs.publish.needs, ["prepare", "verify", "build"]);
   assert.deepEqual(workflow.jobs.publish.permissions, { contents: "write" });
   assert.equal(workflow.on.schedule[0].cron, "17 2 * * *");
+  assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.ok(workflow.on.workflow_dispatch.inputs.release_tag);
   for (const name of ["verify", "build"]) {
     const job = workflow.jobs[name];
@@ -365,6 +366,9 @@ test("写权限 job 等待两套验证，执行可信控制代码；候选只在
   );
   assert.equal(restoreWorkflows?.env.UPSTREAM_SHA, "${{ needs.prepare.outputs.upstreamSha }}");
   assert.match(restoreWorkflows.run, /git restore --source="\$UPSTREAM_SHA" --worktree/);
+  const install = workflow.jobs.build.steps.find((step) => step.run?.includes("Start-Process"));
+  assert.equal(install?.shell, "pwsh");
+  assert.match(install.run, /node scripts\/run-win7-smoke\.mjs "\$exe"/);
   for (const name of ["prepare", "publish"])
     assert.equal(
       workflow.jobs[name].steps.find((step) => step.uses?.startsWith("actions/setup-node@"))?.with[

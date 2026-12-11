@@ -20,6 +20,7 @@ import {
   isWindows7Build,
   resolveWindows7BuilderOptions,
   WINDOWS7_RUNTIME,
+  assertWindows7RipgrepPayload,
   assertWindows7WinptyPayload,
 } from "./scripts/windows7-runtime.mjs";
 import {
@@ -79,6 +80,9 @@ const buildMetadata = getBuildMetadata();
 const targetPlatform = getTargetPlatform();
 const windows7Build = isWindows7Build();
 const windows7BuilderOptions = await resolveWindows7BuilderOptions({ target: targetPlatform });
+const windows7RipgrepDirectory = process.env.ZCODE_WIN7_RIPGREP_DIR;
+if (windows7Build && !windows7RipgrepDirectory)
+  throw new Error("Run pnpm bundle:desktop:win7 first");
 const builtinProviderConfig = await loadBuiltinProviderConfig();
 const desktopProductIdentity = resolveDesktopProductIdentity({
   ...process.env,
@@ -599,7 +603,11 @@ export default {
     }
   },
   afterPack: async (context) => {
-    if (windows7Build) await assertWindows7WinptyPayload(resolvePackagedResourcesDir(context));
+    if (windows7Build) {
+      const resourcesDir = resolvePackagedResourcesDir(context);
+      await assertWindows7WinptyPayload(resourcesDir);
+      await assertWindows7RipgrepPayload(resourcesDir);
+    }
     const actualWindowsTarget =
       context.electronPlatformName === "win32"
         ? resolveElectronBuilderWindowsTarget({
@@ -737,9 +745,13 @@ export default {
       // agent shell 之前完全依赖宿主系统 PATH，GUI 启动时经常拿不到用户自己装的 rg。
       // 这里把 ripgrep 作为桌面端内置 runtime tool 打进 resources/tools，
       // 后续 host/server 把该目录追加到 PATH；用户版本优先，缺失时再由随包 rg 兜底。
-      from: `bundled-tools/${targetPlatform.key}/ripgrep`,
+      from: windows7Build
+        ? windows7RipgrepDirectory
+        : `bundled-tools/${targetPlatform.key}/ripgrep`,
       to: "tools/ripgrep",
-      filter: ["**/*"],
+      filter: windows7Build
+        ? ["rg.exe", "COPYING", "LICENSE-MIT", "UNLICENSE", "PCRE2-LICENCE", "SOURCES.json"]
+        : ["**/*"],
     },
     ...nativeSearchReleasePlan.extraResourceToolIds.map((toolId) => ({
       from: `bundled-tools/${targetPlatform.key}/${toolId}`,

@@ -23,10 +23,10 @@ index 3cbfac7..1c8c62c 100644
      "fmt:check": "oxfmt --check",
      "knip": "knip",
 diff --git a/packages/desktop/electron-builder.config.js b/packages/desktop/electron-builder.config.js
-index 76a2fbd..bfcc5d3 100644
+index 76a2fbd..9521763 100644
 --- a/packages/desktop/electron-builder.config.js
 +++ b/packages/desktop/electron-builder.config.js
-@@ -16,6 +16,12 @@ import {
+@@ -16,6 +16,13 @@ import {
  } from "./scripts/node-pty-package-assets.mjs";
  import { cleanupPackagedSourcemaps } from "./scripts/packaged-sourcemap-cleanup.mjs";
  import { getTargetPlatform } from "./scripts/target-platform.mjs";
@@ -34,21 +34,25 @@ index 76a2fbd..bfcc5d3 100644
 +  isWindows7Build,
 +  resolveWindows7BuilderOptions,
 +  WINDOWS7_RUNTIME,
++  assertWindows7RipgrepPayload,
 +  assertWindows7WinptyPayload,
 +} from "./scripts/windows7-runtime.mjs";
  import {
    resolveDesktopArtifactSuffix,
    resolveDesktopProductIdentity,
-@@ -71,6 +77,8 @@ import {
+@@ -71,6 +78,11 @@ import {
  
  const buildMetadata = getBuildMetadata();
  const targetPlatform = getTargetPlatform();
 +const windows7Build = isWindows7Build();
 +const windows7BuilderOptions = await resolveWindows7BuilderOptions({ target: targetPlatform });
++const windows7RipgrepDirectory = process.env.ZCODE_WIN7_RIPGREP_DIR;
++if (windows7Build && !windows7RipgrepDirectory)
++  throw new Error("Run pnpm bundle:desktop:win7 first");
  const builtinProviderConfig = await loadBuiltinProviderConfig();
  const desktopProductIdentity = resolveDesktopProductIdentity({
    ...process.env,
-@@ -233,7 +241,7 @@ const PACKAGING_PRUNE_PATTERNS = [
+@@ -233,7 +245,7 @@ const PACKAGING_PRUNE_PATTERNS = [
  
  function buildDesktopArtifactName(platformName, extension = "${ext}") {
    // 测试环境产物必须和正式安装包文件名区分，避免上传、下载或人工验收时混用。
@@ -57,7 +61,7 @@ index 76a2fbd..bfcc5d3 100644
  }
  
  function runAsarCommand(args) {
-@@ -500,6 +508,7 @@ export default {
+@@ -500,6 +512,7 @@ export default {
    extraMetadata: {
      version: buildMetadata.appVersion,
      zcodeProductFlavor: desktopProductIdentity.flavor,
@@ -65,7 +69,7 @@ index 76a2fbd..bfcc5d3 100644
      homepage: "https://zcode.z.ai",
      author: {
        name: "ZCode",
-@@ -520,6 +529,7 @@ export default {
+@@ -520,6 +533,7 @@ export default {
      // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
      mirror: resolveElectronDownloadMirror(),
    },
@@ -73,7 +77,7 @@ index 76a2fbd..bfcc5d3 100644
    productName: desktopProductIdentity.productName,
    directories: {
      // macOS arm64/x64 CI 可能共享同一个 checkout 并行打包。
-@@ -581,8 +591,15 @@ export default {
+@@ -581,8 +595,19 @@ export default {
          ? resolve(context.appOutDir, framework.distMacOsAppName, "Contents", "Resources")
          : resolve(context.appOutDir, "resources");
      await stageElectronNotices(context.appOutDir, resources, framework.version);
@@ -85,11 +89,15 @@ index 76a2fbd..bfcc5d3 100644
 +    }
    },
    afterPack: async (context) => {
-+    if (windows7Build) await assertWindows7WinptyPayload(resolvePackagedResourcesDir(context));
++    if (windows7Build) {
++      const resourcesDir = resolvePackagedResourcesDir(context);
++      await assertWindows7WinptyPayload(resourcesDir);
++      await assertWindows7RipgrepPayload(resourcesDir);
++    }
      const actualWindowsTarget =
        context.electronPlatformName === "win32"
          ? resolveElectronBuilderWindowsTarget({
-@@ -634,8 +651,15 @@ export default {
+@@ -634,8 +659,15 @@ export default {
      {
        // node-pty 的**原生件**：bundle 里 node-pty 的 JS 被内联，它按自身 __dirname 找
        // `build/Release/pty.node` ⇒ 必须与 .cjs 同级同构地放在 web-service/ 下。
@@ -107,7 +115,23 @@ index 76a2fbd..bfcc5d3 100644
      },
      {
        // web 静态资源：**排除 sourcemap**（`**/*.map`，实测占 packages/web/dist 的 55%）。
-@@ -839,21 +863,23 @@ export default {
+@@ -713,9 +745,13 @@ export default {
+       // agent shell 之前完全依赖宿主系统 PATH，GUI 启动时经常拿不到用户自己装的 rg。
+       // 这里把 ripgrep 作为桌面端内置 runtime tool 打进 resources/tools，
+       // 后续 host/server 把该目录追加到 PATH；用户版本优先，缺失时再由随包 rg 兜底。
+-      from: `bundled-tools/${targetPlatform.key}/ripgrep`,
++      from: windows7Build
++        ? windows7RipgrepDirectory
++        : `bundled-tools/${targetPlatform.key}/ripgrep`,
+       to: "tools/ripgrep",
+-      filter: ["**/*"],
++      filter: windows7Build
++        ? ["rg.exe", "COPYING", "LICENSE-MIT", "UNLICENSE", "PCRE2-LICENCE", "SOURCES.json"]
++        : ["**/*"],
+     },
+     ...nativeSearchReleasePlan.extraResourceToolIds.map((toolId) => ({
+       from: `bundled-tools/${targetPlatform.key}/${toolId}`,
+@@ -839,21 +875,23 @@ export default {
      installerHeaderIcon: "build/icon_installer.ico",
    },
    detectUpdateChannel: false,
@@ -150,16 +174,17 @@ index 76a2fbd..bfcc5d3 100644
  };
 diff --git a/packages/desktop/scripts/windows7-runtime.mjs b/packages/desktop/scripts/windows7-runtime.mjs
 new file mode 100644
-index 0000000..1300832
+index 0000000..2335346
 --- /dev/null
 +++ b/packages/desktop/scripts/windows7-runtime.mjs
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,121 @@
 +import { createHash } from "node:crypto";
-+import { createReadStream, createWriteStream } from "node:fs";
-+import { mkdir, rename, rm, stat } from "node:fs/promises";
++import { createReadStream, createWriteStream, existsSync } from "node:fs";
++import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 +import { dirname, resolve } from "node:path";
 +import { Readable } from "node:stream";
 +import { pipeline } from "node:stream/promises";
++import { extractPrebuiltArchive } from "../../../scripts/prebuilt-binary-extract.mjs";
 +
 +// 固定发行资产和摘要，禁止把官方 Electron 或上游更新的归档误当成 Win7 运行时。
 +export const WINDOWS7_RUNTIME = Object.freeze({
@@ -169,19 +194,34 @@ index 0000000..1300832
 +  sha256: "c50ba2c10c87331ab961f60569e4d906c8514921ac17e138fd0da21ee4ddb2b1",
 +});
 +
++const ripgrepFile = "ripgrep-14.1.0-x86_64-pc-windows-msvc";
++const ripgrepArchive = {
++  url: `https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/${ripgrepFile}.zip`,
++  sha256: "fe4f75edfaa50f0d4fecbf47696b7629f3449c9c2c5a4da828753139e5a2e203",
++};
++const ripgrepBinarySha256 = "1dce02aae98c0a48c2644abd1849fb90406296d4e0c95e239f95242ee8480ff8";
++const pcre2License = {
++  url: "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.42/LICENCE",
++  sha256: "87d884eceb7fc54611470ce9f74280d28612b0c877adfc767e9676892a638987",
++};
++
 +export function isWindows7Build(env = process.env) {
 +  const value = env.ZCODE_WINDOWS7?.trim() ?? "";
 +  if (!["", "0", "1"].includes(value)) throw new Error("ZCODE_WINDOWS7 must be 0 or 1");
 +  return value === "1";
 +}
 +
-+export async function verifyWindows7Archive(path, expectedHash = WINDOWS7_RUNTIME.sha256) {
++async function verifySha256(path, expectedHash, description) {
 +  const hash = createHash("sha256");
 +  for await (const chunk of createReadStream(path)) hash.update(chunk);
 +  if (hash.digest("hex") !== expectedHash) {
-+    throw new Error(`Win7 Electron SHA-256 mismatch: ${path}`);
++    throw new Error(`${description} SHA-256 mismatch: ${path}`);
 +  }
 +  return resolve(path);
++}
++
++export function verifyWindows7Archive(path, expectedHash = WINDOWS7_RUNTIME.sha256) {
++  return verifySha256(path, expectedHash, "Win7 Electron");
 +}
 +
 +export async function resolveWindows7BuilderOptions({ env = process.env, target }) {
@@ -208,22 +248,56 @@ index 0000000..1300832
 +  }
 +}
 +
-+export async function prepareWindows7Archive({ destination, fetchArchive = fetch }) {
++async function downloadVerified({ asset, destination, fetchArchive = fetch }) {
 +  await mkdir(dirname(destination), { recursive: true });
 +  const temporary = `${destination}.${process.pid}.tmp`;
 +  try {
-+    const response = await fetchArchive(WINDOWS7_RUNTIME.url, {
++    const response = await fetchArchive(asset.url, {
 +      signal: AbortSignal.timeout(300_000),
 +    });
 +    if (!response.ok || !response.body)
-+      throw new Error(`Win7 runtime download: HTTP ${response.status}`);
++      throw new Error(`Win7 download ${asset.url}: HTTP ${response.status}`);
 +    await pipeline(Readable.fromWeb(response.body), createWriteStream(temporary));
-+    await verifyWindows7Archive(temporary);
++    await verifySha256(temporary, asset.sha256, asset.url);
 +    await rename(temporary, destination);
 +    return resolve(destination);
 +  } finally {
 +    await rm(temporary, { force: true });
 +  }
++}
++
++export function prepareWindows7Archive(options) {
++  return downloadVerified({ ...options, asset: WINDOWS7_RUNTIME });
++}
++
++async function prepareCachedAsset(asset, destination) {
++  return existsSync(destination)
++    ? verifySha256(destination, asset.sha256, asset.url)
++    : downloadVerified({ asset, destination });
++}
++
++export async function prepareWindows7Ripgrep({ cacheDirectory, extractDirectory }) {
++  const [archivePath, licensePath] = await Promise.all([
++    prepareCachedAsset(ripgrepArchive, resolve(cacheDirectory, `${ripgrepFile}.zip`)),
++    prepareCachedAsset(pcre2License, resolve(cacheDirectory, "PCRE2-10.42-LICENCE")),
++  ]);
++  extractPrebuiltArchive({ archivePath, archiveExt: "zip", extractDir: extractDirectory });
++  const directory = resolve(extractDirectory, ripgrepFile);
++  await verifySha256(resolve(directory, "rg.exe"), ripgrepBinarySha256, "Win7 ripgrep");
++  await copyFile(licensePath, resolve(directory, "PCRE2-LICENCE"));
++  await writeFile(
++    resolve(directory, "SOURCES.json"),
++    JSON.stringify({ ripgrepArchive, ripgrepBinarySha256, pcre2License }, null, 2) + "\n",
++  );
++  return directory;
++}
++
++export function assertWindows7RipgrepPayload(resourcesDir) {
++  return verifySha256(
++    resolve(resourcesDir, "tools/ripgrep/rg.exe"),
++    ripgrepBinarySha256,
++    "Packaged Win7 ripgrep",
++  );
 +}
 diff --git a/packages/desktop/src/main/autoUpdater.ts b/packages/desktop/src/main/autoUpdater.ts
 index 2ab4f5e..d561280 100644
@@ -241,13 +315,13 @@ index 2ab4f5e..d561280 100644
        clearInterval(autoUpdatePollTimer);
 diff --git a/packages/desktop/test/windows7Runtime.test.mjs b/packages/desktop/test/windows7Runtime.test.mjs
 new file mode 100644
-index 0000000..ed9e570
+index 0000000..83dac95
 --- /dev/null
 +++ b/packages/desktop/test/windows7Runtime.test.mjs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,97 @@
 +import assert from "node:assert/strict";
 +import { createHash } from "node:crypto";
-+import { mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
++import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
 +import test from "node:test";
@@ -256,6 +330,7 @@ index 0000000..ed9e570
 +  verifyWindows7Archive,
 +  prepareWindows7Archive,
 +  resolveWindows7BuilderOptions,
++  assertWindows7RipgrepPayload,
 +} from "../scripts/windows7-runtime.mjs";
 +
 +const target = { os: "win32", arch: "x64" };
@@ -314,7 +389,6 @@ index 0000000..ed9e570
 +});
 +
 +test("Win7 归档必须提供完整 WinPTY 的三个原生文件", async () => {
-+  const { mkdir } = await import("node:fs/promises");
 +  const { assertWindows7WinptyPayload } = await import("../scripts/windows7-runtime.mjs");
 +  const root = await mkdtemp(join(tmpdir(), "win7-pty-"));
 +  try {
@@ -325,6 +399,19 @@ index 0000000..ed9e570
 +      await writeFile(join(path, file), "fixture");
 +    }
 +    await assertWindows7WinptyPayload(root);
++  } finally {
++    await rm(root, { recursive: true, force: true });
++  }
++});
++
++test("Win7 打包拒绝缺失或内容不符的 ripgrep", async () => {
++  const root = await mkdtemp(join(tmpdir(), "win7-ripgrep-"));
++  try {
++    const directory = join(root, "tools/ripgrep");
++    await mkdir(directory, { recursive: true });
++    await assert.rejects(assertWindows7RipgrepPayload(root), { code: "ENOENT" });
++    await writeFile(join(directory, "rg.exe"), "unexpected binary");
++    await assert.rejects(assertWindows7RipgrepPayload(root), /Packaged Win7 ripgrep SHA-256/);
 +  } finally {
 +    await rm(root, { recursive: true, force: true });
 +  }
@@ -558,7 +645,7 @@ index 0000000..3881eed
 +  }
 +});
 diff --git a/packages/desktop/tsup.config.ts b/packages/desktop/tsup.config.ts
-index 98c2bcd..82e1710 100644
+index 98c2bcd..389e1bd 100644
 --- a/packages/desktop/tsup.config.ts
 +++ b/packages/desktop/tsup.config.ts
 @@ -96,6 +96,7 @@ const desktopTsupBundleSecurityOptions = resolveDesktopTsupBundleSecurityOptions
@@ -569,6 +656,21 @@ index 98c2bcd..82e1710 100644
      __ZCODE_VERSION__: JSON.stringify(buildMetadata.appVersion),
      __ZCODE_COMMIT__: JSON.stringify(buildMetadata.buildCommitId),
      __ZCODE_BUILD_TIME__: JSON.stringify(buildMetadata.buildTime),
+@@ -202,7 +203,13 @@ export default defineConfig([
+     platform: "node",
+     target: "node22",
+     external: ["electron"],
+-    noExternal: ["@zcode/shared"],
++    // 沙箱 preload 不能 require 第三方模块：Electron 在 sandbox=true 的 preload 里只提供
++    // `electron` 与 Node 内建模块的 require，其它包名一律 module not found ⇒ preload 加载失败
++    // ⇒ contextBridge 未建立 ⇒ renderer 解引用 window.zcode 时抛 TypeError ⇒ 整窗空白
++    // （Windows 上宿主底色是 #00000000 且未开 transparent，表现为纯黑）。
++    // tsup 默认把 package.json 的 dependencies 当 external，因此 preload 实际用到的 JS 依赖
++    // 必须在这里显式内联：zod 是经 @zcode/shared 的协议 schema 进入 preload 的。
++    noExternal: ["@zcode/shared", "zod"],
+     outExtension: () => ({ js: ".cjs" }),
+     define: createSharedDefines(),
+     esbuildOptions(options) {
 diff --git a/packages/services/src/terminal/terminalService.ts b/packages/services/src/terminal/terminalService.ts
 index 3321201..94c4dfb 100644
 --- a/packages/services/src/terminal/terminalService.ts
@@ -736,16 +838,18 @@ index 0000000..85d9cd5
 +});
 diff --git a/scripts/bundle-desktop-win7.mjs b/scripts/bundle-desktop-win7.mjs
 new file mode 100644
-index 0000000..d364586
+index 0000000..f32baa2
 --- /dev/null
 +++ b/scripts/bundle-desktop-win7.mjs
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,59 @@
 +import { existsSync } from "node:fs";
++import { mkdir, mkdtemp, rm } from "node:fs/promises";
 +import { resolve } from "node:path";
 +import { fileURLToPath } from "node:url";
 +import { spawn } from "node:child_process";
 +import {
 +  prepareWindows7Archive,
++  prepareWindows7Ripgrep,
 +  verifyWindows7Archive,
 +} from "../packages/desktop/scripts/windows7-runtime.mjs";
 +
@@ -754,7 +858,8 @@ index 0000000..d364586
 +    throw new Error("Only --prepare-only is supported; Win7 bundles must rebuild application code");
 +  }
 +  const root = resolve(import.meta.dirname, "..");
-+  const destination = resolve(root, "packages/desktop/.cache/win7/electron-v44.2.0-win32-x64.zip");
++  const cacheDirectory = resolve(root, "packages/desktop/.cache/win7");
++  const destination = resolve(cacheDirectory, "electron-v44.2.0-win32-x64.zip");
 +  const configured = process.env.ZCODE_WIN7_ELECTRON_ZIP;
 +  const archive = configured || (existsSync(destination) ? destination : undefined);
 +  const runtimePath = archive
@@ -762,6 +867,17 @@ index 0000000..d364586
 +    : await prepareWindows7Archive({ destination });
 +  console.log(`[win7] verified runtime: ${runtimePath}`);
 +  if (args.includes("--prepare-only")) return;
++  await mkdir(cacheDirectory, { recursive: true });
++  const extractDirectory = await mkdtemp(resolve(cacheDirectory, "ripgrep-"));
++  try {
++    const ripgrepDirectory = await prepareWindows7Ripgrep({ cacheDirectory, extractDirectory });
++    await bundle(root, runtimePath, ripgrepDirectory);
++  } finally {
++    await rm(extractDirectory, { recursive: true, force: true, maxRetries: 5 });
++  }
++}
++
++async function bundle(root, runtimePath, ripgrepDirectory) {
 +  const child = spawn(process.execPath, ["scripts/bundle.mjs", "--os", "win", "--arch", "x64"], {
 +    cwd: resolve(root, "packages/desktop"),
 +    stdio: "inherit",
@@ -769,6 +885,7 @@ index 0000000..d364586
 +      ...process.env,
 +      ZCODE_WINDOWS7: "1",
 +      ZCODE_WIN7_ELECTRON_ZIP: runtimePath,
++      ZCODE_WIN7_RIPGREP_DIR: ripgrepDirectory,
 +      ZCODE_DESKTOP_DIST_DIR: "dist-win7",
 +      ZCODE_SKIP_PREPARE: "0",
 +      ZCODE_SKIP_BUILD: "0",
@@ -868,13 +985,13 @@ index 0000000..442c701
 +}
 diff --git a/scripts/smoke-win7-desktop.cjs b/scripts/smoke-win7-desktop.cjs
 new file mode 100644
-index 0000000..2b2cf64
+index 0000000..85bd865
 --- /dev/null
 +++ b/scripts/smoke-win7-desktop.cjs
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,117 @@
 +// 使用安装目录中的 EXE + ELECTRON_RUN_AS_NODE=1 执行，验证最终包而非开发依赖。
 +const assert = require("node:assert/strict");
-+const { mkdtemp, rm } = require("node:fs/promises");
++const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
 +const { createRequire } = require("node:module");
 +const { tmpdir, release } = require("node:os");
 +const { dirname, join, sep } = require("node:path");
@@ -890,6 +1007,17 @@ index 0000000..2b2cf64
 +  const appRoot = dirname(process.execPath);
 +  const appRequire = createRequire(join(appRoot, "resources/app.asar/package.json"));
 +  assert.equal(appRequire("./package.json").zcodeWindows7, true);
++  const preloadDirectory = join(appRoot, "resources/app.asar/out/preload");
++  const preloadFiles = await readdir(preloadDirectory);
++  assert.ok(preloadFiles.includes("index.cjs"), "Packaged desktop preload is missing");
++  for (const file of preloadFiles.filter((file) => file.endsWith(".cjs"))) {
++    const source = await readFile(join(preloadDirectory, file), "utf8");
++    assert.doesNotMatch(
++      source,
++      /\brequire\s*\(\s*["']zod(?:\/[^"']+)?["']/,
++      `${file}: external zod`,
++    );
++  }
 +  // 未安装包内依赖时，不能向上回退到构建工作区的 node_modules 后误报成功。
 +  const ptyEntry = appRequire.resolve("node-pty").toLowerCase();
 +  assert.ok(
@@ -903,17 +1031,20 @@ index 0000000..2b2cf64
 +    ["ripgrep", "rg.exe"],
 +    ["ugrep", "ugrep.exe"],
 +  ]) {
++    const isRipgrep = executable === "rg.exe";
 +    const result = spawnSync(
 +      join(appRoot, "resources/tools", directory, executable),
-+      ["--version"],
++      isRipgrep ? ["--pcre2", "--color=never", "(?<=ZCODE_)WIN7$", "-"] : ["--version"],
 +      {
 +        encoding: "utf8",
++        ...(isRipgrep ? { input: "ZCODE_WIN7\nZCODE_OTHER\n" } : {}),
 +        timeout: 15_000,
 +        windowsHide: true,
 +      },
 +    );
 +    if (result.error) throw result.error;
 +    assert.equal(result.status, 0, `${executable}: ${result.stderr}`);
++    if (isRipgrep) assert.equal(result.stdout.trim(), "ZCODE_WIN7");
 +  }
 +  const directory = await mkdtemp(join(tmpdir(), "zcode-win7-smoke-"));
 +  try {

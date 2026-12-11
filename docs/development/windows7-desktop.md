@@ -18,6 +18,11 @@ ConPTY，旧系统使用 WinPTY；未知版本拒绝猜测并使用兼容后端�
 不尝试 ConPTY DLL。依赖的 node-pty 必须包含 WinPTY 的 pty.node、winpty.dll 和 winpty-agent.exe。
 Win7 构建关闭自动更新，防止被常规更新源替换成不支持 Win7 的运行时。
 
+Win7 安装包内的 `resources/tools/ripgrep/rg.exe` 使用官方 ripgrep 14.1.0 x64 MSVC 发行资产。
+当前常规版的 ripgrep 依赖 Win7 缺少的 `WaitOnAddress`。Win7 构建下载并校验固定归档，
+在独立的临时目录解包并携带发行资产附带的许可证。打包门禁检查最终 `rg.exe` 的摘要。
+兼容补丁包含上游的 preload 内联 Zod 修复。安装包检查所有 preload 产物是否仍外部引用 Zod，防止启动黑屏。
+
 ## 构建
 
 ```bash

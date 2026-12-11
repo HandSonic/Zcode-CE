@@ -1,6 +1,6 @@
 // 使用安装目录中的 EXE + ELECTRON_RUN_AS_NODE=1 执行，验证最终包而非开发依赖。
 const assert = require("node:assert/strict");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
 const { createRequire } = require("node:module");
 const { tmpdir, release } = require("node:os");
 const { dirname, join, sep } = require("node:path");
@@ -16,6 +16,17 @@ async function main() {
   const appRoot = dirname(process.execPath);
   const appRequire = createRequire(join(appRoot, "resources/app.asar/package.json"));
   assert.equal(appRequire("./package.json").zcodeWindows7, true);
+  const preloadDirectory = join(appRoot, "resources/app.asar/out/preload");
+  const preloadFiles = await readdir(preloadDirectory);
+  assert.ok(preloadFiles.includes("index.cjs"), "Packaged desktop preload is missing");
+  for (const file of preloadFiles.filter((file) => file.endsWith(".cjs"))) {
+    const source = await readFile(join(preloadDirectory, file), "utf8");
+    assert.doesNotMatch(
+      source,
+      /\brequire\s*\(\s*["']zod(?:\/[^"']+)?["']/,
+      `${file}: external zod`,
+    );
+  }
   // 未安装包内依赖时，不能向上回退到构建工作区的 node_modules 后误报成功。
   const ptyEntry = appRequire.resolve("node-pty").toLowerCase();
   assert.ok(
@@ -29,17 +40,20 @@ async function main() {
     ["ripgrep", "rg.exe"],
     ["ugrep", "ugrep.exe"],
   ]) {
+    const isRipgrep = executable === "rg.exe";
     const result = spawnSync(
       join(appRoot, "resources/tools", directory, executable),
-      ["--version"],
+      isRipgrep ? ["--pcre2", "--color=never", "(?<=ZCODE_)WIN7$", "-"] : ["--version"],
       {
         encoding: "utf8",
+        ...(isRipgrep ? { input: "ZCODE_WIN7\nZCODE_OTHER\n" } : {}),
         timeout: 15_000,
         windowsHide: true,
       },
     );
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `${executable}: ${result.stderr}`);
+    if (isRipgrep) assert.equal(result.stdout.trim(), "ZCODE_WIN7");
   }
   const directory = await mkdtemp(join(tmpdir(), "zcode-win7-smoke-"));
   try {
