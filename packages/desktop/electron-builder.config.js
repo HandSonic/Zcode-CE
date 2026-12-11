@@ -20,6 +20,7 @@ import {
   isWindows7Build,
   resolveWindows7BuilderOptions,
   WINDOWS7_RUNTIME,
+  assertWindows7RipgrepPayload,
   assertWindows7WinptyPayload,
 } from "./scripts/windows7-runtime.mjs";
 import {
@@ -79,6 +80,9 @@ const buildMetadata = getBuildMetadata();
 const targetPlatform = getTargetPlatform();
 const windows7Build = isWindows7Build();
 const windows7BuilderOptions = await resolveWindows7BuilderOptions({ target: targetPlatform });
+const windows7RipgrepDirectory = process.env.ZCODE_WIN7_RIPGREP_DIR;
+if (windows7Build && !windows7RipgrepDirectory)
+  throw new Error("Run pnpm bundle:desktop:win7 first");
 const builtinProviderConfig = await loadBuiltinProviderConfig();
 const desktopProductIdentity = resolveDesktopProductIdentity({
   ...process.env,
@@ -523,13 +527,13 @@ export default {
   // 有时无法从依赖树里稳定推导出 Electron 版本，导致 bundle 直接中断。
   // 显式写死当前桌面端使用的 Electron 版本，避免打包阶段再做不可靠的猜测。
   electronVersion: desktopElectronVersion,
-  ...windows7BuilderOptions,
   electronDownload: {
     // ELECTRON_MIRROR 是 @electron/get 的全局环境变量，会覆盖 dmg-builder 等
     // generic artifact 自己传入的 mirrorOptions，导致 builder 辅助包被错误拼到 Electron runtime 镜像目录。
     // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
     mirror: resolveElectronDownloadMirror(),
   },
+  ...windows7BuilderOptions,
   productName: desktopProductIdentity.productName,
   directories: {
     // macOS arm64/x64 CI 可能共享同一个 checkout 并行打包。
@@ -599,7 +603,11 @@ export default {
     }
   },
   afterPack: async (context) => {
-    if (windows7Build) await assertWindows7WinptyPayload(resolvePackagedResourcesDir(context));
+    if (windows7Build) {
+      const resourcesDir = resolvePackagedResourcesDir(context);
+      await assertWindows7WinptyPayload(resourcesDir);
+      await assertWindows7RipgrepPayload(resourcesDir);
+    }
     const actualWindowsTarget =
       context.electronPlatformName === "win32"
         ? resolveElectronBuilderWindowsTarget({
@@ -737,9 +745,13 @@ export default {
       // agent shell 之前完全依赖宿主系统 PATH，GUI 启动时经常拿不到用户自己装的 rg。
       // 这里把 ripgrep 作为桌面端内置 runtime tool 打进 resources/tools，
       // 后续 host/server 把该目录追加到 PATH；用户版本优先，缺失时再由随包 rg 兜底。
-      from: `bundled-tools/${targetPlatform.key}/ripgrep`,
+      from: windows7Build
+        ? windows7RipgrepDirectory
+        : `bundled-tools/${targetPlatform.key}/ripgrep`,
       to: "tools/ripgrep",
-      filter: ["**/*"],
+      filter: windows7Build
+        ? ["rg.exe", "COPYING", "LICENSE-MIT", "UNLICENSE", "PCRE2-LICENCE", "SOURCES.json"]
+        : ["**/*"],
     },
     ...nativeSearchReleasePlan.extraResourceToolIds.map((toolId) => ({
       from: `bundled-tools/${targetPlatform.key}/${toolId}`,

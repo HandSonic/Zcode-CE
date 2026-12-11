@@ -13,8 +13,8 @@ import {
 } from "./terminalProfile.js";
 import { registerMemoryDiagnosticsProvider } from "#src/memoryDiagnostics.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import { assertLocalTerminalNativeSupported, type LocalLibcSnapshot } from "./localLibcSupport.js";
 import { resolveWindowsPtyPolicy } from "./windowsPtyPolicy.js";
+import { assertLocalTerminalNativeSupported, type LocalLibcSnapshot } from "./localLibcSupport.js";
 
 const require = createRequire(import.meta.url);
 type NodePtyModule = typeof import("node-pty");
