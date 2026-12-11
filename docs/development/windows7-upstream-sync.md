@@ -18,6 +18,9 @@ Win7 发版工作流、补丁或配置的变更合入 `main` 后会立即检查�
 补丁基线与首次生成来源记录在 `config/windows7-release.json`；补丁是独立维护的应用改动，
 不会把维护分支随后新增的上游未发布代码带进旧 Release。
 Electron 打包配置沿用正式 tag 的常规版本设置。Win7 使用独立的运行时覆盖项，优先于该设置。
+已确认只影响某个上游 tag 的问题，可以在 `config/windows7-release.json` 指定该 tag 的上游回移补丁。
+准备和发布使用同一补丁清单，按通用补丁、回移补丁的顺序计算 SHA-256，并要求所有补丁严格应用。
+`v3.16.3-ce.1.fix.1` 回移上游 `1623576` 的 Windows ASAR preload 路径修复。新版上游已包含该修复。
 
 `.github/workflows/**` 属于 fork 控制面，候选保留控制提交中的版本；除此之外不混入维护分支应用源码。
 候选只有可信控制提交作为父提交，tree 则来自 Release+Win7 补丁；上游 tag SHA 单独写入清单。

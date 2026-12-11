@@ -20,7 +20,7 @@ on:
       - scripts/publish-win7-upstream.mjs
       - scripts/test/win7Upstream*.test.mjs
       - config/windows7-release.json
-      - patches/windows7-desktop.patch
+      - patches/windows7-*.patch
 permissions:
   contents: read
 concurrency:

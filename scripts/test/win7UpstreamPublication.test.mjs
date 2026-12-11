@@ -24,7 +24,9 @@ async function publicationFixture(t, options = {}) {
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(resolve(cwd, ".tmp/win7-installers"), { recursive: true });
   await mkdir(resolve(cwd, "patches"));
+  await mkdir(resolve(cwd, "config"));
   const patch = Buffer.from("trusted Win7 patch\n");
+  const backport = Buffer.from("trusted tag-specific fix\n");
   const installerName = "ZCode-CE-3.15.1-ce.1-x64-win7.exe";
   const installerBytes = Buffer.from("installer produced by the validated Windows build");
   const env = {
@@ -47,10 +49,20 @@ async function publicationFixture(t, options = {}) {
     controllerCommit: base,
     candidateCommit: candidate,
     packageVersion: "3.15.1-ce.1",
-    patchSha256: hash(patch),
+    patchSha256: hash(options.backport ? Buffer.concat([patch, backport]) : patch),
     runUrl: "https://github.com/HandSonic/Zcode-CE/actions/runs/42",
   };
   await writeFile(resolve(cwd, "patches/windows7-desktop.patch"), patch);
+  if (options.backport) await writeFile(resolve(cwd, "patches/backport.patch"), backport);
+  await writeFile(
+    resolve(cwd, "config/windows7-release.json"),
+    JSON.stringify({
+      patchFile: "patches/windows7-desktop.patch",
+      ...(options.backport
+        ? { releasePatches: { [manifest.upstreamTag]: "patches/backport.patch" } }
+        : {}),
+    }),
+  );
   await writeFile(resolve(cwd, ".tmp/win7-release.json"), JSON.stringify(manifest));
   await writeFile(resolve(cwd, ".tmp/win7-installers", installerName), installerBytes);
   const state = { release: null, assets: [], branch: "", outputTag: "", events: [] };
@@ -170,7 +182,7 @@ const run = ({ cwd, env, api, gitRun, upload }) =>
   publishWin7Release({ cwd, env, api, gitRun, upload });
 
 test("发布先建草稿，再上传核对全部附件，最后公开 prerelease；重跑不改公开版本", async (t) => {
-  const fixture = await publicationFixture(t);
+  const fixture = await publicationFixture(t, { backport: true });
   const first = await run(fixture);
   assert.equal(first.reused, false);
   assert.equal(first.release.draft, false);

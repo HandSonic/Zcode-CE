@@ -112,11 +112,22 @@ export async function githubApi(
   return response.status === 204 ? null : response.json();
 }
 
+export function releasePatchPaths(cwd, config, tag) {
+  const base = resolve(cwd, config.patchFile);
+  const backport = config.releasePatches?.[tag];
+  return backport ? [base, resolve(cwd, backport)] : [base];
+}
+
+export async function releasePatchDigest(paths) {
+  const patches = await Promise.all(paths.map((path) => readFile(path)));
+  return createHash("sha256").update(Buffer.concat(patches)).digest("hex");
+}
+
 export async function prepareReleaseCandidate({
   cwd,
   upstreamRef,
   controllerSha,
-  patchPath,
+  patchPaths,
   bundlePath,
   upstreamTag,
 }) {
@@ -125,11 +136,10 @@ export async function prepareReleaseCandidate({
   releaseTagName(upstreamTag);
   if (!/^[a-f0-9]{40}$/.test(controllerSha)) throw new Error("Expected full controller SHA");
   const upstreamSha = await git(cwd, ["rev-parse", "--verify", `${upstreamRef}^{commit}`]);
-  const patch = await readFile(patchPath);
-  const patchSha256 = createHash("sha256").update(patch).digest("hex");
+  const patchSha256 = await releasePatchDigest(patchPaths);
   await git(cwd, ["checkout", "--detach", upstreamSha]);
   // 三方应用失败必须停止，不能用维护分支的最新源码替代正式 Release。
-  await git(cwd, ["apply", "--3way", resolve(patchPath)]);
+  for (const path of patchPaths) await git(cwd, ["apply", "--3way", path]);
   const workflows = await git(cwd, ["ls-files", ".github/workflows"]);
   if (workflows) await git(cwd, ["rm", "-r", "--", ".github/workflows"]);
   if (await git(cwd, ["ls-tree", "--name-only", controllerSha, ".github/workflows"]))
@@ -271,7 +281,7 @@ export async function prepareWin7Release({
       cwd: candidateDir,
       upstreamRef: manifest.upstreamCommit,
       controllerSha,
-      patchPath: resolve(cwd, config.patchFile),
+      patchPaths: releasePatchPaths(cwd, config, selected.tag_name),
       bundlePath,
       upstreamTag: selected.tag_name,
     });
