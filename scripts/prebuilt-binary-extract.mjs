@@ -39,13 +39,21 @@ export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cw
   mkdirSync(extractDir, { recursive: true });
   if (archiveExt === "zip") {
     if (process.platform === "win32") {
+      const archive = archivePath.replaceAll("'", "''");
+      const destination = extractDir.replaceAll("'", "''");
+      // pwsh 的 PSModulePath 可能让 Windows PowerShell 加载不兼容的 Archive 模块。
+      const command = [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archive}', '${destination}')`,
+      ].join("; ");
       runCommand("powershell.exe", [
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
+        command,
       ]);
       return;
     }
