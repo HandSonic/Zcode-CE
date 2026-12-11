@@ -190,15 +190,18 @@ export async function prepareWin7Release({
   const controllerSha = await git(cwd, ["rev-parse", "HEAD"]);
   const controlBranch = env.CONTROL_BRANCH || "main";
   await git(cwd, ["check-ref-format", "--branch", controlBranch]);
-  const releases = pendingReleases(
-    await allReleases(api, UPSTREAM_REPOSITORY),
-    config.minimumPublishedAt,
-    env.RELEASE_TAG || "",
-  );
-  if (env.RELEASE_TAG && releases.length !== 1)
-    throw new Error("Requested tag is not a published stable release");
+  const upstreamReleases = await allReleases(api, UPSTREAM_REPOSITORY);
+  const requestedTag = env.RELEASE_TAG || "";
+  let releases = pendingReleases(upstreamReleases, config.minimumPublishedAt);
+  if (requestedTag) {
+    const requested = pendingReleases(upstreamReleases, config.minimumPublishedAt, requestedTag);
+    if (requested.length !== 1) throw new Error("Requested tag is not a published stable release");
+    const index = releases.findIndex((release) => release.id === requested[0].id);
+    releases = index < 0 ? requested : releases.slice(0, index + 1);
+  }
   let selected;
   let manifest;
+  let upgradeFrom;
   for (const release of releases) {
     const outputTag = releaseTagName(release.tag_name);
     await git(cwd, [
@@ -232,6 +235,7 @@ export async function prepareWin7Release({
       if (error.status !== 404) throw error;
     }
     if (!assertPublishedRelease(existing, manifest)) {
+      if (requestedTag && release.tag_name !== requestedTag) continue;
       selected = release;
       break;
     }
@@ -250,6 +254,12 @@ export async function prepareWin7Release({
       lines.find(([, ref]) => ref === `refs/tags/${outputTag}`)?.[0];
     if (actual !== existing.target_commitish)
       throw new Error("Published Win7 tag moved or disappeared; refusing to skip it");
+    const installer = existing.assets.find((asset) => asset.name.endsWith("-win7.exe"));
+    upgradeFrom = {
+      tag: outputTag,
+      installerName: installer.name,
+      sha256: installer.digest.slice("sha256:".length),
+    };
   }
   if (!selected) return { changed: false, controllerSha, controlBranch };
   const candidateDir = resolve(cwd, ".tmp/win7-release-candidate");
@@ -269,6 +279,7 @@ export async function prepareWin7Release({
       candidateCommit: result.candidateSha,
       patchSha256: result.patchSha256,
       packageVersion: result.packageVersion,
+      ...(upgradeFrom ? { upgradeFrom } : {}),
     });
     await writeFile(
       resolve(cwd, ".tmp/win7-release.json"),

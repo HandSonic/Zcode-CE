@@ -10,6 +10,7 @@ import {
   assertPublishedRelease,
   pendingReleases,
   prepareReleaseCandidate,
+  prepareWin7Release,
   releaseTagName,
   sourceMarker,
 } from "../sync-win7-upstream.mjs";
@@ -200,6 +201,70 @@ test("已公开Win7版本必须有正确来源、完整附件和精确目标SHA"
   assert.throws(() =>
     assertPublishedRelease(published(), { ...manifest, upstreamCommit: "d".repeat(40) }),
   );
+});
+
+test("手动构建从最近的已公开前序版本升级，跳过缺失和更晚版本", async (t) => {
+  const f = await fixture(t);
+  const upstream = "Zcode-CE/Zcode-CE";
+  const repository = "test/win7";
+  const date = (day) => `2026-10-${day}T00:00:00Z`;
+  const releases = [
+    formal(44, "v1.2.4", date(25)),
+    formal(40, "v1.2.0", date(21)),
+    formal(41, "v1.2.1", date(22)),
+    formal(42, "v1.2.2", date(23)),
+    formal(43, f.upstreamTag, date(24)),
+  ];
+  const completed = new Map();
+  for (const [id, tag] of [
+    [40, "v1.2.0"],
+    [41, "v1.2.1"],
+  ]) {
+    const outputTag = releaseTagName(tag);
+    const installerName = `ZCode-CE-${tag.slice(1)}-win-x64-win7.exe`;
+    await git(f.cwd, "tag", tag, f.upstreamSha);
+    await git(f.cwd, "tag", outputTag, f.controllerSha);
+    completed.set(
+      outputTag,
+      published({
+        tag_name: outputTag,
+        target_commitish: f.controllerSha,
+        body: sourceMarker({ upstreamReleaseId: id, upstreamCommit: f.upstreamSha }),
+        assets: [asset(installerName), asset("SHA256SUMS.txt"), asset("win7-release.json")],
+      }),
+    );
+  }
+  await git(f.cwd, "tag", "v1.2.2", f.upstreamSha);
+  await git(f.cwd, "remote", "add", "origin", f.cwd);
+  await git(f.cwd, "config", `url.${f.cwd}.insteadOf`, `https://github.com/${upstream}.git`);
+  await put(
+    f.cwd,
+    "config/windows7-release.json",
+    JSON.stringify({
+      upstreamRepository: upstream,
+      minimumPublishedAt: date(21),
+      patchFile: f.patchPath,
+    }),
+  );
+  const result = await prepareWin7Release({
+    cwd: f.cwd,
+    env: { RELEASE_TAG: f.upstreamTag, GITHUB_REPOSITORY: repository, GITHUB_RUN_ID: "42" },
+    api: async (route) => {
+      if (route === `/repos/${upstream}/releases?per_page=100&page=1`) return releases;
+      const prefix = `/repos/${repository}/releases/tags/`;
+      assert.ok(route.startsWith(prefix));
+      const tag = route.slice(prefix.length);
+      assert.notEqual(tag, "win7-v1.2.4");
+      return completed.get(tag);
+    },
+  });
+  assert.equal(result.upstreamSha, f.upstreamSha);
+  const prepared = JSON.parse(await readFile(join(f.cwd, ".tmp/win7-release.json"), "utf8"));
+  assert.deepEqual(prepared.upgradeFrom, {
+    tag: "win7-v1.2.1",
+    installerName: "ZCode-CE-1.2.1-win-x64-win7.exe",
+    sha256: "b".repeat(64),
+  });
 });
 
 test("候选严格来自精确annotated tag+静态补丁，不带maintenance额外应用代码", async (t) => {

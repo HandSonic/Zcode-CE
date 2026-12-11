@@ -368,6 +368,9 @@ test("写权限 job 等待两套验证，执行可信控制代码；候选只在
   assert.match(restoreWorkflows.run, /git restore --source="\$UPSTREAM_SHA" --worktree/);
   const install = workflow.jobs.build.steps.find((step) => step.run?.includes("Start-Process"));
   assert.equal(install?.shell, "pwsh");
+  assert.match(install.run, /Baseline installer checksum mismatch/);
+  assert.match(install.run, /Install-Win7Package \$previous \$installDir/);
+  assert.match(install.run, /ZCODE_WIN7_EXPECTED_VERSION = \$manifest\.packageVersion/);
   assert.match(install.run, /node scripts\/run-win7-smoke\.mjs "\$exe"/);
   for (const name of ["prepare", "publish"])
     assert.equal(

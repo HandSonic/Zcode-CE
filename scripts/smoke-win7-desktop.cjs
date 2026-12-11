@@ -15,7 +15,15 @@ async function main() {
     assert.match(release(), /^6\.1\./, "Windows 7 required for --require-win7");
   const appRoot = dirname(process.execPath);
   const appRequire = createRequire(join(appRoot, "resources/app.asar/package.json"));
-  assert.equal(appRequire("./package.json").zcodeWindows7, true);
+  const pkg = appRequire("./package.json");
+  assert.equal(pkg.zcodeWindows7, true);
+  if (process.env.ZCODE_WIN7_EXPECTED_VERSION) {
+    assert.equal(
+      pkg.version,
+      process.env.ZCODE_WIN7_EXPECTED_VERSION,
+      "Installed version mismatch",
+    );
+  }
   const preloadDirectory = join(appRoot, "resources/app.asar/out/preload");
   const preloadFiles = await readdir(preloadDirectory);
   assert.ok(preloadFiles.includes("index.cjs"), "Packaged desktop preload is missing");
