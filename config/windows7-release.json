@@ -7,5 +7,8 @@
   "patchFile": "patches/windows7-desktop.patch",
   "releasePatches": {
     "v3.16.3-ce.1.fix.1": "patches/windows7-v3.16.3-ce.1.fix.1.patch"
+  },
+  "releaseRevisions": {
+    "v3.17.2-ce.1": 2
   }
 }

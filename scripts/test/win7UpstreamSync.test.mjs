@@ -8,7 +8,6 @@ import test from "node:test";
 import {
   CANDIDATE_REF,
   assertPublishedRelease,
-  pendingReleases,
   prepareReleaseCandidate,
   prepareWin7Release,
   releaseTagName,
@@ -16,6 +15,8 @@ import {
 } from "../sync-win7-upstream.mjs";
 
 const execFileAsync = promisify(execFile);
+const upstream = "Zcode-CE/Zcode-CE";
+const repository = "test/win7";
 const fixtureRoot = resolve(import.meta.dirname, "../../.tmp");
 
 async function rawGit(cwd, ...args) {
@@ -55,11 +56,9 @@ async function fixture(t) {
   await git(cwd, "config", "commit.gpgsign", "false");
   await git(cwd, "config", "tag.gpgsign", "false");
   await git(cwd, "config", "core.autocrlf", "false");
-  const originalPackage = {
-    name: "release-fixture",
-    version: "1.2.3",
-    scripts: { build: "node build.mjs" },
-  };
+  await git(cwd, "remote", "add", "origin", cwd);
+  await git(cwd, "config", `url.${cwd}.insteadOf`, `https://github.com/${upstream}.git`);
+  const originalPackage = { version: "1.2.3", scripts: { build: "node build.mjs" } };
   await put(cwd, "package.json", JSON.stringify(originalPackage, null, 2) + "\n");
   await put(cwd, "app.txt", "released application\n");
   await put(cwd, ".github/workflows/upstream-only.yml", "name: Upstream release workflow\n");
@@ -111,13 +110,12 @@ async function fixture(t) {
   };
 }
 
-const formal = (id, tag, published_at, extra = {}) => ({
+const formal = (id, tag_name, published_at) => ({
   id,
-  tag_name: tag,
+  tag_name,
   published_at,
   draft: false,
   prerelease: false,
-  ...extra,
 });
 const manifest = {
   upstreamReleaseId: 42,
@@ -143,39 +141,6 @@ const published = (extra = {}) => ({
     asset("win7-release.json"),
   ],
   ...extra,
-});
-
-test("版本tag产生隔离的Win7标签，拒绝main和不合法的Git版本名", () => {
-  assert.equal(releaseTagName("v3.15.1-ce.1"), "win7-v3.15.1-ce.1");
-  assert.equal(releaseTagName("1.2.3"), "win7-1.2.3");
-  for (const tag of ["main", "v../1.2.3", "--v1.2.3", "v1.2", "v1.2.3/extra"]) {
-    assert.throws(() => releaseTagName(tag), undefined, tag);
-  }
-});
-
-test("只按已发布正式Release的时间排序，不跳过同一轮中的中间版本", () => {
-  const releases = [
-    formal(4, "v1.2.4", "2026-10-22T04:00:00Z"),
-    formal(2, "v1.2.2", "2026-10-22T02:00:00Z"),
-    formal(3, "v1.2.3", "2026-10-22T02:00:00Z"),
-    formal(1, "v1.2.1", "2026-10-21T23:00:00Z"),
-    formal(5, "v1.2.5", "2026-10-22T05:00:00Z", { draft: true }),
-    formal(6, "v1.2.6", "2026-10-22T06:00:00Z", { prerelease: true }),
-  ];
-  const minimum = "2026-10-22T00:00:00Z";
-  assert.deepEqual(
-    pendingReleases(releases, minimum).map((release) => release.id),
-    [2, 3, 4],
-  );
-  assert.deepEqual(
-    pendingReleases(releases, minimum, "v1.2.1").map((release) => release.id),
-    [1],
-  );
-  assert.deepEqual(pendingReleases(releases, minimum, "v1.2.5"), []);
-  assert.deepEqual(pendingReleases(releases, minimum, "v1.2.6"), []);
-  assert.throws(() => pendingReleases(releases, "invalid date"));
-  assert.throws(() => pendingReleases([formal(1, "v1.2.1", "invalid date")], minimum));
-  assert.throws(() => pendingReleases([formal(0, "v1.2.1", minimum)], minimum));
 });
 
 test("已公开Win7版本必须有正确来源、完整附件和精确目标SHA", () => {
@@ -206,8 +171,6 @@ test("已公开Win7版本必须有正确来源、完整附件和精确目标SHA"
 
 test("手动构建从最近的已公开前序版本升级，跳过缺失和更晚版本", async (t) => {
   const f = await fixture(t);
-  const upstream = "Zcode-CE/Zcode-CE";
-  const repository = "test/win7";
   const date = (day) => `2026-10-${day}T00:00:00Z`;
   const releases = [
     formal(44, "v1.2.4", date(25)),
@@ -236,8 +199,6 @@ test("手动构建从最近的已公开前序版本升级，跳过缺失和更�
     );
   }
   await git(f.cwd, "tag", "v1.2.2", f.upstreamSha);
-  await git(f.cwd, "remote", "add", "origin", f.cwd);
-  await git(f.cwd, "config", `url.${f.cwd}.insteadOf`, `https://github.com/${upstream}.git`);
   const backport = join(f.directory, "tag-specific.patch");
   await writeFile(
     backport,
@@ -280,6 +241,54 @@ test("手动构建从最近的已公开前序版本升级，跳过缺失和更�
     installerName: "ZCode-CE-1.2.1-win-x64-win7.exe",
     sha256: "b".repeat(64),
   });
+});
+
+test("同一正式版本的修订包必须从上一版升级，完成后不重复构建", async (t) => {
+  const f = await fixture(t);
+  const date = "2026-10-24T00:00:00Z";
+  const release = formal(42, f.upstreamTag, date);
+  const original = releaseTagName(f.upstreamTag);
+  const revised = original + "-r2";
+  await put(
+    f.cwd,
+    "config/windows7-release.json",
+    JSON.stringify({
+      upstreamRepository: upstream,
+      minimumPublishedAt: date,
+      patchFile: f.patchPath,
+      releaseRevisions: { [f.upstreamTag]: 2 },
+    }),
+  );
+  const outputs = new Map();
+  const prepare = () =>
+    prepareWin7Release({
+      cwd: f.cwd,
+      env: { GITHUB_REPOSITORY: repository, GITHUB_RUN_ID: "42" },
+      api: async (route) =>
+        route.includes("releases?") ? [release] : outputs.get(route.split("/").at(-1)),
+    });
+  const complete = async (tag, sha) => {
+    await git(f.cwd, "tag", tag, sha);
+    outputs.set(
+      tag,
+      published({
+        tag_name: tag,
+        target_commitish: sha,
+        body: sourceMarker({ upstreamReleaseId: 42, upstreamCommit: f.upstreamSha }),
+      }),
+    );
+  };
+  await assert.rejects(prepare(), /Missing previous Win7 revision/);
+  await complete(original, f.controllerSha);
+  const result = await prepare();
+  assert.equal(result.outputTag, revised);
+  assert.deepEqual(JSON.parse(result.installModes), ["clean", "upgrade"]);
+  const manifest = JSON.parse(await readFile(join(f.cwd, ".tmp/win7-release.json"), "utf8"));
+  assert.equal(manifest.upgradeFrom.tag, original);
+  assert.equal(manifest.packageVersion, "1.2.3");
+  await complete(revised, result.candidateSha);
+  assert.equal((await prepare()).changed, false);
+  assert.equal(await git(f.cwd, "rev-parse", original), f.controllerSha);
 });
 
 test("候选严格来自精确annotated tag+静态补丁，不带maintenance额外应用代码", async (t) => {

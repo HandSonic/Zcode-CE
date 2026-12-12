@@ -18,7 +18,7 @@ const SHA = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-export function assertManifestIdentity(manifest, env) {
+export function assertManifestIdentity(manifest, env, config = {}) {
   const repo = env.GITHUB_REPOSITORY;
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo || ""))
     throw new Error("Invalid destination repository");
@@ -37,7 +37,8 @@ export function assertManifestIdentity(manifest, env) {
     !SHA256.test(manifest.patchSha256 || "") ||
     manifest.controllerCommit !== env.CONTROLLER_SHA ||
     manifest.candidateCommit !== env.CANDIDATE_SHA ||
-    manifest.outputTag !== releaseTagName(manifest.upstreamTag) ||
+    manifest.outputTag !==
+      releaseTagName(manifest.upstreamTag, config.releaseRevisions?.[manifest.upstreamTag]) ||
     manifest.packageVersion !== manifest.upstreamTag.replace(/^v/, "") ||
     !Number.isFinite(Date.parse(manifest.upstreamPublishedAt)) ||
     manifest.runUrl !== `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`
@@ -104,6 +105,8 @@ export function createReleaseAssets(manifest, installerName, installerBytes) {
     installerBytes.length === 0
   )
     throw new Error("Expected one nonempty installer for the validated Win7 version");
+  const revision = manifest.outputTag.slice(releaseTagName(manifest.upstreamTag).length);
+  if (revision) installerName = installerName.replace(/-win7\.exe$/, `${revision}-win7.exe`);
   const installer = {
     name: installerName,
     bytes: installerBytes,
@@ -195,8 +198,8 @@ function draftDetails(manifest) {
   return {
     tag_name: manifest.outputTag,
     target_commitish: manifest.candidateCommit,
-    name: `${manifest.upstreamTag} — Windows 7 experimental`,
-    body: `${sourceMarker(manifest)}\n\n基于 [${UPSTREAM_REPOSITORY} ${manifest.upstreamTag}](${manifest.upstreamUrl}) 的 Windows 7 实验构建。\n\n- 上游提交：${manifest.upstreamCommit}\n- Win7 补丁 SHA-256：${manifest.patchSha256}\n- 控制提交：${manifest.controllerCommit}\n- 已验证候选：${manifest.candidateCommit}\n- 检查与构建：[workflow run](${manifest.runUrl})\n\nLinux 检查、Windows 打包及包内 SQLite、WinPTY、搜索工具 smoke 已通过。现代 Windows smoke 不代替 Win7 真机验收；固定社区 Electron 版本和摘要不自动升级。本版本保持 prerelease，不接管常规桌面 latest 或自动更新源。`,
+    name: `${manifest.outputTag} — Windows 7 experimental`,
+    body: `${sourceMarker(manifest)}\n\n基于 [${UPSTREAM_REPOSITORY} ${manifest.upstreamTag}](${manifest.upstreamUrl}) 的 Windows 7 实验构建。\n\n- 上游提交：${manifest.upstreamCommit}\n- Win7 补丁 SHA-256：${manifest.patchSha256}\n- 控制提交：${manifest.controllerCommit}\n- 已验证候选：${manifest.candidateCommit}\n- 检查与构建：[workflow run](${manifest.runUrl})\n\nLinux 检查、Windows 全新安装、桌面启动、SQLite、WinPTY 和搜索工具检查已通过。${manifest.upgradeFrom ? ` 已从 ${manifest.upgradeFrom.tag} 覆盖升级验证。` : ""} 电脑控制驱动需 Windows 10 1809 或更高版本。现代 Windows smoke 不代替 Win7 真机验收；固定社区 Electron 版本和摘要不自动升级。本版本保持 prerelease，不接管常规桌面 latest 或自动更新源。`,
     draft: true,
     prerelease: true,
     make_latest: "false",
@@ -233,7 +236,8 @@ export async function publishWin7Release({
   upload = uploadReleaseAsset,
 } = {}) {
   const manifest = JSON.parse(await readFile(resolve(cwd, ".tmp/win7-release.json"), "utf8"));
-  assertManifestIdentity(manifest, env);
+  const config = JSON.parse(await readFile(resolve(cwd, "config/windows7-release.json"), "utf8"));
+  assertManifestIdentity(manifest, env, config);
   const repository = env.GITHUB_REPOSITORY;
   const callApi = (path, options = {}) => api(path, { ...options, token: env.GITHUB_TOKEN });
   const runGit = (args) => gitRun(cwd, args);
@@ -241,7 +245,6 @@ export async function publishWin7Release({
   await runGit(["check-ref-format", `refs/tags/${manifest.outputTag}`]);
   if ((await runGit(["rev-parse", "HEAD"])) !== manifest.controllerCommit)
     throw new Error("Publisher must execute from the trusted controller checkout");
-  const config = JSON.parse(await readFile(resolve(cwd, "config/windows7-release.json"), "utf8"));
   if (
     (await releasePatchDigest(releasePatchPaths(cwd, config, manifest.upstreamTag))) !==
     manifest.patchSha256

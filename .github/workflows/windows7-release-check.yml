@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing experimental Win7 release tag to verify
-        required: true
+        description: Existing Win7 tag (empty checks the latest published Win7 build)
+        required: false
         type: string
-        default: win7-v3.15.1-ce.1
+        default: ""
   push:
     branches: [codex/win7-smoke-gate]
 permissions:
@@ -35,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v5
         with:
@@ -46,10 +47,15 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'win7-v3.15.1-ce.1' }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          $assetDir = Join-Path $env:RUNNER_TEMP 'win7-release-assets'
-          gh release download "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" --pattern '*-win7.exe' --pattern 'SHA256SUMS.txt' --dir "$assetDir"
+          if (!$env:RELEASE_TAG) {
+            $env:RELEASE_TAG = gh release list --repo "$env:GITHUB_REPOSITORY" --exclude-drafts --json tagName,isPrerelease,publishedAt --jq '[.[] | select(.isPrerelease and (.tagName | startswith("win7-v")))] | max_by(.publishedAt) | .tagName'
+            if ($LASTEXITCODE -ne 0 -or $env:RELEASE_TAG -notmatch '^win7-v[0-9]') { throw 'No published Win7 build' }
+          }
+          Write-Host "Verifying $env:RELEASE_TAG"
+          $assetDir = Join-Path $env:GITHUB_WORKSPACE '.tmp/win7-installers'
+          gh release download "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" --pattern '*-win7.exe' --pattern 'SHA256SUMS.txt' --pattern 'win7-release.json' --dir "$assetDir"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installers = @(Get-ChildItem -LiteralPath $assetDir -Filter '*-win7.exe')
           if ($installers.Count -ne 1) { throw 'Expected one installer' }
@@ -57,16 +63,12 @@ jobs:
           $sums = (Get-Content -LiteralPath (Join-Path $assetDir 'SHA256SUMS.txt') -Raw).Trim()
           $actual = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($sums -cne "$actual  $($installer.Name)") { throw 'Installer checksum mismatch' }
-          "WIN7_INSTALLER=$($installer.FullName)" >> $env:GITHUB_ENV
-      - name: Install published package on the modern Windows runner
+          $manifest = Get-Content -LiteralPath "$assetDir/win7-release.json" -Raw | ConvertFrom-Json
+          if ($manifest.outputTag -cne $env:RELEASE_TAG -or $manifest.assets.sha256 -cnotcontains $actual) { throw 'Release mismatch' }
+          Copy-Item -LiteralPath "$assetDir/win7-release.json" -Destination '.tmp/win7-release.json'
+      - name: Install and launch the published desktop
         shell: pwsh
-        run: |
-          $installDir = Join-Path $env:RUNNER_TEMP 'win7-release-installed'
-          $installer = Start-Process -FilePath $env:WIN7_INSTALLER -ArgumentList "/S /D=$installDir" -Wait -PassThru
-          if ($installer.ExitCode -ne 0) { throw "Installer failed: $($installer.ExitCode)" }
-          $exe = Join-Path $installDir 'ZCode-CE.exe'
-          if (!(Test-Path -LiteralPath $exe)) { throw 'Installed executable is missing' }
-          "WIN7_INSTALLED_EXE=$exe" >> $env:GITHUB_ENV
+        run: ./scripts/verify-win7-install.ps1 -Mode clean
       - name: Require-Win7 probe must fail on this modern Windows host
         shell: bash
         run: |
@@ -79,6 +81,3 @@ jobs:
           assert.match(result.stderr, /Windows 7 required/);
           console.log('Negative runtime probe correctly blocked success.');
           NODE
-      - name: Verify installed SQLite, WinPTY and search tools
-        shell: pwsh
-        run: node scripts/run-win7-smoke.mjs "$env:WIN7_INSTALLED_EXE"

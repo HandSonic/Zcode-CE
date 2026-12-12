@@ -26,6 +26,14 @@ export type ZCodeRuntimeEnv = "development" | "production" | "test";
 
 type EnvRecord = Record<string, string | undefined>;
 
+/** 0.28.2 的 Windows 驱动静态导入 CreateSyntheticPointerDevice，旧系统即使找到包也无法加载。 */
+export function supportsWindowsCuaDriver(osRelease: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(osRelease);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major > 10 || (major === 10 && Number(match[3]) >= 17763);
+}
+
 export function isCuaDevModeRequested(env: EnvRecord = process.env): boolean {
   const explicit = env[ZCODE_CUA_DEV_MODE_ENV_KEY]?.trim().toLowerCase();
   return explicit === "1" || explicit === "true" || explicit === "on";

@@ -1,5 +1,7 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const PATCH_MARKER = "; zcode-installer-details-v1";
 
@@ -81,20 +83,74 @@ export function patchNsisInstallSectionSource(source) {
   return sourceEol === "\r\n" ? patched.replaceAll("\n", "\r\n") : patched;
 }
 
-export async function patchNsisInstallSectionFile(filePath) {
-  const source = await readFile(filePath, "utf8");
-  const patched = patchNsisInstallSectionSource(source);
-  if (patched === source) {
-    return { changed: false, originalSource: null };
+// 回移 electron-builder #9769 (a356198)。Shell 只分配路径本身的长度，首次按用户安装时
+// 固定读取 NSIS_MAX_STRLEN 个字符可能越界并在解包前触发 0xc0000005。
+function patchWindows7MultiUser(source) {
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const lookup = `System::Call 'SHELL32::SHGetKnownFolderPath(g "\${FOLDERID_UserProgramFiles}", i \${KF_FLAG_CREATE}, p 0, *p .r2)i.r1'`;
+  const release = "  System::Call 'OLE32::CoTaskMemFree(p r2)'";
+  const previous = [
+    "System::Store S",
+    "# Win7 has a per-user programfiles known folder and this can be a non-default location",
+    lookup,
+    "${If} $1 == 0",
+    "  System::Call '*$2(&w${NSIS_MAX_STRLEN} .s)'",
+    "  StrCpy $0 $1",
+    release,
+    "${endif}",
+    "System::Store L",
+  ].join(eol + "      ");
+  const safe = [
+    "Push $1",
+    "Push $2",
+    "# UserProgramFiles is the per-user install root and can be a non-default location",
+    "StrCpy $2 0",
+    lookup,
+    "${If} $1 == 0",
+    "  System::Call 'KERNEL32::lstrcpynW(w .r0, p r2, i ${NSIS_MAX_STRLEN})p'",
+    "${endif}",
+    "# SHGetKnownFolderPath may return allocated memory even on failure",
+    "${If} $2 != 0",
+    release,
+    "${endif}",
+    "Pop $2",
+    "Pop $1",
+  ].join(eol + "      ");
+  if (source.includes(safe) && !source.includes("&w${NSIS_MAX_STRLEN}")) return source;
+  if (!source.includes(previous) || source.indexOf(previous) !== source.lastIndexOf(previous)) {
+    throw new Error("electron-builder multiUser.nsh 的按用户安装模板已变化");
   }
-
-  await writeFile(filePath, patched, "utf8");
-  return { changed: true, originalSource: source };
+  return source.replace(previous, () => safe);
 }
 
-export function restoreNsisInstallSectionFileSync({ filePath, originalSource }) {
-  if (originalSource !== null) {
-    writeFileSync(filePath, originalSource, "utf8");
+export async function patchNsisTemplates(directory, { windows7Build }) {
+  const templates = [["installSection.nsh", patchNsisInstallSectionSource]];
+  if (windows7Build) templates.push(["multiUser.nsh", patchWindows7MultiUser]);
+  const originals = new Map();
+  const restore = () => {
+    for (const [file, source] of originals) writeFileSync(file, source, "utf8");
+    originals.clear();
+  };
+  try {
+    for (const [name, patch] of templates) {
+      const file = join(directory, name);
+      const source = await readFile(file, "utf8");
+      const patched = patch(source);
+      if (patched === source) continue;
+      // pnpm 可能将模板硬链接到共享 store。先写独立文件再替换，恢复时也只写私有副本。
+      const temporary = file + "." + randomUUID();
+      try {
+        await writeFile(temporary, patched, { flag: "wx" });
+        await rename(temporary, file);
+        originals.set(file, source);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    }
+    return restore;
+  } catch (error) {
+    restore();
+    throw error;
   }
 }
 

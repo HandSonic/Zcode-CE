@@ -1,8 +1,9 @@
 /* eslint-disable max-lines -- host process 服务注册和启动装配需要集中维护，拆散后会更难追踪依赖注入顺序 */
 // Node.js service implementations — NOT safe to import in browser code
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, release } from "node:os";
 import { join } from "node:path";
+import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
 import {
   createNodeProviderRuntimePathEnv,
   NodeModelSelectionConfigRepository,
@@ -1805,16 +1806,22 @@ export function createLocalServices(options: {
   // 先用前向引用连接 agent service 的 CUA turn tracker，避免在活跃 CUA 请求中途重启 Helper；
   // service 创建完成后再赋值。Helper recovery 始终不能回收 Agent。
   let hasActiveTurnRef: (() => boolean) | undefined;
-  const isCuaEnabledForContext = (context?: CuaProductMcpServerResolverContext): boolean =>
+  // 迁移来的插件偏好仍然保留，只有当前系统能加载驱动时才启动 Helper 和注入会话凭据。
+  const cuaOsSupported = process.platform !== "win32" || supportsWindowsCuaDriver(release());
+  const isCuaEnabledForContext = (context?: CuaProductMcpServerResolverContext): boolean => {
+    if (!cuaOsSupported) return false;
     // 保留 main 原有 gate 行为（避免回归）：dev/internal 特性开启时（ZCODE_CUA_DEV_MODE=1 或
     // ZCODE_CUA_PRODUCT_HELPER=1）即视为启用，不依赖 config.json 显式 enable——main 的 bootstrap
     // 用 isZCodeCuaInternalFeatureEnabled 门控 bundled plugin，与 feat 的 workspace enablement 不同。
     // 生产路径（dev mode off）回落到官方插件 workspace enablement 判定（与 feat 一致）。
-    isZCodeCuaInternalFeatureEnabled(process.env) ||
-    isOfficialCuaPluginEnabledForWorkspace({
-      env: process.env,
-      workingDirectory: context?.workspacePath,
-    });
+    return (
+      isZCodeCuaInternalFeatureEnabled(process.env) ||
+      isOfficialCuaPluginEnabledForWorkspace({
+        env: process.env,
+        workingDirectory: context?.workspacePath,
+      })
+    );
+  };
   const defaultCuaProductHelperLifecycle =
     new CuaHelperLifecycleManager<ManagedDefaultCuaProductHelper>(async (managed) => {
       await managed.helper.host.stop();

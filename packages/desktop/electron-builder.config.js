@@ -71,10 +71,7 @@ import {
   parseAsarListWithPackState,
 } from "./scripts/desktop-native-package-policy.mjs";
 import { replaceAppAsarFromStaging } from "./scripts/app-asar-repack.mjs";
-import {
-  patchNsisInstallSectionFile,
-  restoreNsisInstallSectionFileSync,
-} from "./scripts/patch-nsis-install-section.mjs";
+import { patchNsisTemplates } from "./scripts/patch-nsis-install-section.mjs";
 
 const buildMetadata = getBuildMetadata();
 const targetPlatform = getTargetPlatform();
@@ -111,9 +108,7 @@ const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
 // Linux CI（pnpm hoisted）往往解析不到该二进制，`asar list` 未运行即 exit 1。
 // 显式依赖 @electron/asar 并用 Node 直接执行 CLI，避免跨平台找不齐 shim。
 const requireFromConfig = createRequire(import.meta.url);
-let nsisInstallSectionPatched = false;
-let nsisInstallSectionOriginalSource = null;
-let nsisInstallSectionPath = null;
+let nsisTemplatesPatched = false;
 const desktopElectronVersion = requireFromConfig("./package.json").devDependencies.electron;
 const asarCliPath = resolve(
   dirname(requireFromConfig.resolve("@electron/asar/package.json")),
@@ -561,31 +556,21 @@ export default {
     runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
       restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
     );
-    if (context.electronPlatformName !== "win32" || nsisInstallSectionPatched) {
+    if (context.electronPlatformName !== "win32" || nsisTemplatesPatched) {
       return;
     }
 
-    nsisInstallSectionPath = resolve(
+    const templateDirectory = resolve(
       dirname(requireFromConfig.resolve("app-builder-lib/package.json")),
       "templates",
       "nsis",
-      "installSection.nsh",
     );
-    const patchResult = await runTimedAsync("beforePack:patchNsisInstallSection", () =>
-      patchNsisInstallSectionFile(nsisInstallSectionPath),
+    const restore = await runTimedAsync("beforePack:patchNsisTemplates", () =>
+      patchNsisTemplates(templateDirectory, { windows7Build }),
     );
-    nsisInstallSectionPatched = true;
-    nsisInstallSectionOriginalSource = patchResult.originalSource;
-    if (patchResult.changed) {
-      // electron-builder 在当前进程内随后才会编译 NSIS；等整个构建进程退出后恢复 node_modules
-      // 中的上游模板，避免把一次打包的定制内容永久留在开发依赖里。
-      process.once("exit", () => {
-        restoreNsisInstallSectionFileSync({
-          filePath: nsisInstallSectionPath,
-          originalSource: nsisInstallSectionOriginalSource,
-        });
-      });
-    }
+    nsisTemplatesPatched = true;
+    // electron-builder 在当前进程内随后才编译 NSIS，进程退出时恢复开发依赖里的模板。
+    process.once("exit", restore);
   },
   afterExtract: async (context) => {
     // 修复：macOS 重命名阶段会删除归档顶层许可证，必须在 afterExtract 保留目标平台原文。

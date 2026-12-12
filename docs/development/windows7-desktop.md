@@ -24,6 +24,14 @@ Win7 安装包内的 `resources/tools/ripgrep/rg.exe` 使用官方 ripgrep 14.1.
 Windows 构建通过系统 ZIP API 解包，解包失败会立即停止构建。
 兼容补丁包含上游的 preload 内联 Zod 修复。安装包检查所有 preload 产物是否仍外部引用 Zod，防止启动黑屏。
 
+Win7 安装器在构建时回移 [electron-builder #9769](https://github.com/electron-userland/electron-builder/pull/9769)。
+首次按用户安装时，NSIS 安全复制 Windows 返回的程序目录，保留目录重定向和自定义路径。
+已修复的模板保持原样，无法识别的旧模板停止构建。常规桌面包沿用原有配置。
+
+当前电脑控制驱动需要 Windows 10 1809 或更高版本的系统接口。低版本 Windows 在设置页显示限制，
+宿主不向会话提供该驱动。保留已有启用偏好，以便把数据迁到支持的系统后继续使用。
+普通终端、文件操作、搜索和浏览器工具各自独立。
+
 ## 构建
 
 ```bash
