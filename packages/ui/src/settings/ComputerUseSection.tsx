@@ -106,12 +106,14 @@ export function ComputerUseSection({
   const { status, settled, refresh } = useCuaPermissionStatus(path ?? null, workspaceIdentity);
   const availableStatus = status && isCuaPermissionStatusAvailable(status) ? status : null;
 
-  // macOS 版本门槛：低版本系统上 Helper 被 LaunchServices -10825 拒启，表象是授权反复无响应。
-  // 查询一次主进程判定（GetCuaOsSupport），低于地板时渲染提示卡并隐藏授权操作区。
-  // 查询失败按无门槛处理，不阻塞设置页；useCuaPermissionStatus 轮询保留，仅隐藏交互入口。
+  // 主进程读取真实内核版本。旧 Windows 无法加载驱动，隐藏开关但不改写已有插件偏好。
   const [osSupport, setOsSupport] = useState<CuaOsSupport | null>(null);
   useEffect(() => {
-    if (!supportsLocalMacWorkspace || typeof platform.executeDesktopCommand !== "function") return;
+    if (
+      (!supportsLocalMacWorkspace && !supportsLocalWindowsWorkspace) ||
+      typeof platform.executeDesktopCommand !== "function"
+    )
+      return;
     let cancelled = false;
     void platform
       .executeDesktopCommand(DesktopCommandIds.GetCuaOsSupport)
@@ -119,12 +121,12 @@ export function ComputerUseSection({
         if (!cancelled) setOsSupport(result as CuaOsSupport);
       })
       .catch(() => {
-        /* 查询失败按无门槛处理，不阻塞设置页 */
+        if (!cancelled) setOsSupport({ kind: "not-applicable" });
       });
     return () => {
       cancelled = true;
     };
-  }, [supportsLocalMacWorkspace, platform]);
+  }, [supportsLocalMacWorkspace, supportsLocalWindowsWorkspace, platform]);
 
   const macOsBelowCuaFloor = osSupport?.kind === "macos-below-minimum";
 
@@ -766,8 +768,18 @@ export function ComputerUseSection({
     );
   };
 
-  if (!supportsComputerUseSettings) {
-    // 远端 / Linux 环境若直接 return null，设置页只剩标题，会让用户误以为页面加载失败。
+  if (
+    supportsLocalWindowsWorkspace &&
+    !osSupport &&
+    typeof platform.executeDesktopCommand === "function"
+  ) {
+    return <p>{intl.formatMessage({ id: "settings.computerUse.pluginState.loadingTitle" })}</p>;
+  }
+
+  const windowsUnsupported =
+    supportsLocalWindowsWorkspace && osSupport?.kind === "windows-below-minimum";
+  if (!supportsComputerUseSettings || windowsUnsupported) {
+    // 远端或低版本 Windows 若直接 return null，设置页只剩标题，会让用户误以为页面加载失败。
     // 保留入口并明确能力边界，且不渲染任何会触发本地 CUA 写操作的控件。
     return (
       <div className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-ui-base text-warning">
@@ -775,9 +787,11 @@ export function ComputerUseSection({
           {intl.formatMessage({ id: "settings.computerUse.unsupported.title" })}
         </p>
         <p className="mt-1 text-ui-sm text-foreground-subtle">
-          {/* Linux 已改为「可用但实验性」，走不到这张卡片；这里只剩远端与 web 两种情形，
-              二者共用同一句说明，不再需要按 kind 分支。 */}
-          {intl.formatMessage({ id: "settings.computerUse.unsupported.remoteDescription" })}
+          {intl.formatMessage({
+            id: windowsUnsupported
+              ? "settings.computerUse.unsupported.windowsDescription"
+              : "settings.computerUse.unsupported.remoteDescription",
+          })}
         </p>
       </div>
     );

@@ -10,6 +10,33 @@ index fe3a3d1..60cc6ba 100644
 +# Reproducible Windows 7 experimental runtime and installer output.
 +packages/desktop/.cache/win7/
 +packages/desktop/dist-win7/
+diff --git a/apps/zcode-cli/packages/node-repl-host/src/server.ts b/apps/zcode-cli/packages/node-repl-host/src/server.ts
+index cb8e820..14a5a1a 100644
+--- a/apps/zcode-cli/packages/node-repl-host/src/server.ts
++++ b/apps/zcode-cli/packages/node-repl-host/src/server.ts
+@@ -1,4 +1,5 @@
+ /* eslint-disable max-lines -- shared node_repl host 的 worker、CUA bridge 和生命周期必须保持同一边界。 */
++import { release } from "node:os";
+ import { resolve } from "node:path";
+ import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+ import { INVALID_PARAMS, Server, type Tool } from "@modelcontextprotocol/server";
+@@ -15,6 +16,7 @@ import {
+   type NodeReplRunResult,
+ } from "@zcode/core/repl";
+ import { createComputerUseRuntime, type ComputerUseRuntime } from "@zcode/zcode-cua";
++import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
+ import { z } from "zod";
+ import { createBrowserBridgeGlobals, type ActiveNodeReplCall } from "./browser-bridge.js";
+ import {
+@@ -396,6 +398,8 @@ export function captureComputerUseRuntimeFromEnvironment(
+   // 取值口径与 plugin-host-command.ts 一致（严格等于 "1"）：宿主只在确实要提供
+   // Computer Use 时才注入该值，写成 "0" 或空串都视为不提供。
+   if (env.ZCODE_CUA_NODE_REPL_HOST !== "1") return undefined;
++  // 独立启动或复用旧宿主环境时也检查系统版本，包可解析不意味着原生驱动可加载。
++  if (process.platform === "win32" && !supportsWindowsCuaDriver(release())) return undefined;
+   // 护栏：驱动**解析不到**时不要报告「CUA 可用」。
+   //
+   // 为什么必须在这里探测：`createComputerUseRuntime` 总是返回一个对象，而驱动是懒加载
 diff --git a/package.json b/package.json
 index 3cbfac7..1c8c62c 100644
 --- a/package.json
@@ -23,7 +50,7 @@ index 3cbfac7..1c8c62c 100644
      "fmt:check": "oxfmt --check",
      "knip": "knip",
 diff --git a/packages/desktop/electron-builder.config.js b/packages/desktop/electron-builder.config.js
-index 76a2fbd..9521763 100644
+index 76a2fbd..9ac0eaf 100644
 --- a/packages/desktop/electron-builder.config.js
 +++ b/packages/desktop/electron-builder.config.js
 @@ -16,6 +16,13 @@ import {
@@ -40,7 +67,15 @@ index 76a2fbd..9521763 100644
  import {
    resolveDesktopArtifactSuffix,
    resolveDesktopProductIdentity,
-@@ -71,6 +78,11 @@ import {
+@@ -64,13 +71,15 @@ import {
+   parseAsarListWithPackState,
+ } from "./scripts/desktop-native-package-policy.mjs";
+ import { replaceAppAsarFromStaging } from "./scripts/app-asar-repack.mjs";
+-import {
+-  patchNsisInstallSectionFile,
+-  restoreNsisInstallSectionFileSync,
+-} from "./scripts/patch-nsis-install-section.mjs";
++import { patchNsisTemplates } from "./scripts/patch-nsis-install-section.mjs";
  
  const buildMetadata = getBuildMetadata();
  const targetPlatform = getTargetPlatform();
@@ -52,7 +87,18 @@ index 76a2fbd..9521763 100644
  const builtinProviderConfig = await loadBuiltinProviderConfig();
  const desktopProductIdentity = resolveDesktopProductIdentity({
    ...process.env,
-@@ -233,7 +245,7 @@ const PACKAGING_PRUNE_PATTERNS = [
+@@ -99,9 +108,7 @@ const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
+ // Linux CI（pnpm hoisted）往往解析不到该二进制，`asar list` 未运行即 exit 1。
+ // 显式依赖 @electron/asar 并用 Node 直接执行 CLI，避免跨平台找不齐 shim。
+ const requireFromConfig = createRequire(import.meta.url);
+-let nsisInstallSectionPatched = false;
+-let nsisInstallSectionOriginalSource = null;
+-let nsisInstallSectionPath = null;
++let nsisTemplatesPatched = false;
+ const desktopElectronVersion = requireFromConfig("./package.json").devDependencies.electron;
+ const asarCliPath = resolve(
+   dirname(requireFromConfig.resolve("@electron/asar/package.json")),
+@@ -233,7 +240,7 @@ const PACKAGING_PRUNE_PATTERNS = [
  
  function buildDesktopArtifactName(platformName, extension = "${ext}") {
    // 测试环境产物必须和正式安装包文件名区分，避免上传、下载或人工验收时混用。
@@ -61,7 +107,7 @@ index 76a2fbd..9521763 100644
  }
  
  function runAsarCommand(args) {
-@@ -500,6 +512,7 @@ export default {
+@@ -500,6 +507,7 @@ export default {
    extraMetadata: {
      version: buildMetadata.appVersion,
      zcodeProductFlavor: desktopProductIdentity.flavor,
@@ -69,7 +115,7 @@ index 76a2fbd..9521763 100644
      homepage: "https://zcode.z.ai",
      author: {
        name: "ZCode",
-@@ -520,6 +533,7 @@ export default {
+@@ -520,6 +528,7 @@ export default {
      // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
      mirror: resolveElectronDownloadMirror(),
    },
@@ -77,7 +123,46 @@ index 76a2fbd..9521763 100644
    productName: desktopProductIdentity.productName,
    directories: {
      // macOS arm64/x64 CI 可能共享同一个 checkout 并行打包。
-@@ -581,8 +595,19 @@ export default {
+@@ -547,31 +556,21 @@ export default {
+     runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
+       restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
+     );
+-    if (context.electronPlatformName !== "win32" || nsisInstallSectionPatched) {
++    if (context.electronPlatformName !== "win32" || nsisTemplatesPatched) {
+       return;
+     }
+ 
+-    nsisInstallSectionPath = resolve(
++    const templateDirectory = resolve(
+       dirname(requireFromConfig.resolve("app-builder-lib/package.json")),
+       "templates",
+       "nsis",
+-      "installSection.nsh",
+     );
+-    const patchResult = await runTimedAsync("beforePack:patchNsisInstallSection", () =>
+-      patchNsisInstallSectionFile(nsisInstallSectionPath),
++    const restore = await runTimedAsync("beforePack:patchNsisTemplates", () =>
++      patchNsisTemplates(templateDirectory, { windows7Build }),
+     );
+-    nsisInstallSectionPatched = true;
+-    nsisInstallSectionOriginalSource = patchResult.originalSource;
+-    if (patchResult.changed) {
+-      // electron-builder 在当前进程内随后才会编译 NSIS；等整个构建进程退出后恢复 node_modules
+-      // 中的上游模板，避免把一次打包的定制内容永久留在开发依赖里。
+-      process.once("exit", () => {
+-        restoreNsisInstallSectionFileSync({
+-          filePath: nsisInstallSectionPath,
+-          originalSource: nsisInstallSectionOriginalSource,
+-        });
+-      });
+-    }
++    nsisTemplatesPatched = true;
++    // electron-builder 在当前进程内随后才编译 NSIS，进程退出时恢复开发依赖里的模板。
++    process.once("exit", restore);
+   },
+   afterExtract: async (context) => {
+     // 修复：macOS 重命名阶段会删除归档顶层许可证，必须在 afterExtract 保留目标平台原文。
+@@ -581,8 +580,19 @@ export default {
          ? resolve(context.appOutDir, framework.distMacOsAppName, "Contents", "Resources")
          : resolve(context.appOutDir, "resources");
      await stageElectronNotices(context.appOutDir, resources, framework.version);
@@ -97,7 +182,7 @@ index 76a2fbd..9521763 100644
      const actualWindowsTarget =
        context.electronPlatformName === "win32"
          ? resolveElectronBuilderWindowsTarget({
-@@ -634,8 +659,15 @@ export default {
+@@ -634,8 +644,15 @@ export default {
      {
        // node-pty 的**原生件**：bundle 里 node-pty 的 JS 被内联，它按自身 __dirname 找
        // `build/Release/pty.node` ⇒ 必须与 .cjs 同级同构地放在 web-service/ 下。
@@ -115,7 +200,7 @@ index 76a2fbd..9521763 100644
      },
      {
        // web 静态资源：**排除 sourcemap**（`**/*.map`，实测占 packages/web/dist 的 55%）。
-@@ -713,9 +745,13 @@ export default {
+@@ -713,9 +730,13 @@ export default {
        // agent shell 之前完全依赖宿主系统 PATH，GUI 启动时经常拿不到用户自己装的 rg。
        // 这里把 ripgrep 作为桌面端内置 runtime tool 打进 resources/tools，
        // 后续 host/server 把该目录追加到 PATH；用户版本优先，缺失时再由随包 rg 兜底。
@@ -131,7 +216,7 @@ index 76a2fbd..9521763 100644
      },
      ...nativeSearchReleasePlan.extraResourceToolIds.map((toolId) => ({
        from: `bundled-tools/${targetPlatform.key}/${toolId}`,
-@@ -839,21 +875,23 @@ export default {
+@@ -839,21 +860,23 @@ export default {
      installerHeaderIcon: "build/icon_installer.ico",
    },
    detectUpdateChannel: false,
@@ -172,6 +257,105 @@ index 76a2fbd..9521763 100644
 +        releaseType: "release",
 +      },
  };
+diff --git a/packages/desktop/scripts/patch-nsis-install-section.mjs b/packages/desktop/scripts/patch-nsis-install-section.mjs
+index dcd067a..c1a45e6 100644
+--- a/packages/desktop/scripts/patch-nsis-install-section.mjs
++++ b/packages/desktop/scripts/patch-nsis-install-section.mjs
+@@ -1,5 +1,7 @@
+-import { readFile, writeFile } from "node:fs/promises";
++import { randomUUID } from "node:crypto";
++import { readFile, rename, rm, writeFile } from "node:fs/promises";
+ import { writeFileSync } from "node:fs";
++import { join } from "node:path";
+ 
+ const PATCH_MARKER = "; zcode-installer-details-v1";
+ 
+@@ -81,20 +83,74 @@ export function patchNsisInstallSectionSource(source) {
+   return sourceEol === "\r\n" ? patched.replaceAll("\n", "\r\n") : patched;
+ }
+ 
+-export async function patchNsisInstallSectionFile(filePath) {
+-  const source = await readFile(filePath, "utf8");
+-  const patched = patchNsisInstallSectionSource(source);
+-  if (patched === source) {
+-    return { changed: false, originalSource: null };
++// 回移 electron-builder #9769 (a356198)。Shell 只分配路径本身的长度，首次按用户安装时
++// 固定读取 NSIS_MAX_STRLEN 个字符可能越界并在解包前触发 0xc0000005。
++function patchWindows7MultiUser(source) {
++  const eol = source.includes("\r\n") ? "\r\n" : "\n";
++  const lookup = `System::Call 'SHELL32::SHGetKnownFolderPath(g "\${FOLDERID_UserProgramFiles}", i \${KF_FLAG_CREATE}, p 0, *p .r2)i.r1'`;
++  const release = "  System::Call 'OLE32::CoTaskMemFree(p r2)'";
++  const previous = [
++    "System::Store S",
++    "# Win7 has a per-user programfiles known folder and this can be a non-default location",
++    lookup,
++    "${If} $1 == 0",
++    "  System::Call '*$2(&w${NSIS_MAX_STRLEN} .s)'",
++    "  StrCpy $0 $1",
++    release,
++    "${endif}",
++    "System::Store L",
++  ].join(eol + "      ");
++  const safe = [
++    "Push $1",
++    "Push $2",
++    "# UserProgramFiles is the per-user install root and can be a non-default location",
++    "StrCpy $2 0",
++    lookup,
++    "${If} $1 == 0",
++    "  System::Call 'KERNEL32::lstrcpynW(w .r0, p r2, i ${NSIS_MAX_STRLEN})p'",
++    "${endif}",
++    "# SHGetKnownFolderPath may return allocated memory even on failure",
++    "${If} $2 != 0",
++    release,
++    "${endif}",
++    "Pop $2",
++    "Pop $1",
++  ].join(eol + "      ");
++  if (source.includes(safe) && !source.includes("&w${NSIS_MAX_STRLEN}")) return source;
++  if (!source.includes(previous) || source.indexOf(previous) !== source.lastIndexOf(previous)) {
++    throw new Error("electron-builder multiUser.nsh 的按用户安装模板已变化");
+   }
+-
+-  await writeFile(filePath, patched, "utf8");
+-  return { changed: true, originalSource: source };
++  return source.replace(previous, () => safe);
+ }
+ 
+-export function restoreNsisInstallSectionFileSync({ filePath, originalSource }) {
+-  if (originalSource !== null) {
+-    writeFileSync(filePath, originalSource, "utf8");
++export async function patchNsisTemplates(directory, { windows7Build }) {
++  const templates = [["installSection.nsh", patchNsisInstallSectionSource]];
++  if (windows7Build) templates.push(["multiUser.nsh", patchWindows7MultiUser]);
++  const originals = new Map();
++  const restore = () => {
++    for (const [file, source] of originals) writeFileSync(file, source, "utf8");
++    originals.clear();
++  };
++  try {
++    for (const [name, patch] of templates) {
++      const file = join(directory, name);
++      const source = await readFile(file, "utf8");
++      const patched = patch(source);
++      if (patched === source) continue;
++      // pnpm 可能将模板硬链接到共享 store。先写独立文件再替换，恢复时也只写私有副本。
++      const temporary = file + "." + randomUUID();
++      try {
++        await writeFile(temporary, patched, { flag: "wx" });
++        await rename(temporary, file);
++        originals.set(file, source);
++      } finally {
++        await rm(temporary, { force: true });
++      }
++    }
++    return restore;
++  } catch (error) {
++    restore();
++    throw error;
+   }
+ }
+ 
 diff --git a/packages/desktop/scripts/windows7-runtime.mjs b/packages/desktop/scripts/windows7-runtime.mjs
 new file mode 100644
 index 0000000..2335346
@@ -313,6 +497,85 @@ index 2ab4f5e..d561280 100644
      autoUpdaterDisabledForProductFlavor = true;
      if (autoUpdatePollTimer) {
        clearInterval(autoUpdatePollTimer);
+diff --git a/packages/desktop/src/main/cuaOsSupport.ts b/packages/desktop/src/main/cuaOsSupport.ts
+index 4d590f8..d4aecde 100644
+--- a/packages/desktop/src/main/cuaOsSupport.ts
++++ b/packages/desktop/src/main/cuaOsSupport.ts
+@@ -1,5 +1,6 @@
+ import { release } from "node:os";
+ import type { CuaOsSupport } from "@zcode/shared";
++import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
+ 
+ // 承诺地板 = max(Helper Info.plist LSMinimumSystemVersion 12.0, SEA 二进制 minos 11.0)。
+ // 2026-08 事故：地板检查缺位时，低版本 macOS 用户只看到授权反复无响应
+@@ -15,10 +16,13 @@ function darwinMajorToMacosMajor(major: number): number {
+ 
+ export function resolveCuaOsSupport(
+   platform = process.platform,
+-  darwinRelease = release(),
++  osRelease = release(),
+ ): CuaOsSupport {
++  if (platform === "win32") {
++    return { kind: supportsWindowsCuaDriver(osRelease) ? "supported" : "windows-below-minimum" };
++  }
+   if (platform !== "darwin") return { kind: "not-applicable" };
+-  const major = Number.parseInt(darwinRelease.split(".")[0] ?? "0", 10);
++  const major = Number.parseInt(osRelease.split(".")[0] ?? "0", 10);
+   if (Number.isNaN(major)) return { kind: "supported" };
+   if (major < CUA_MINIMUM_DARWIN_MAJOR) {
+     return {
+diff --git a/packages/desktop/test/windows7Installer.test.mjs b/packages/desktop/test/windows7Installer.test.mjs
+new file mode 100644
+index 0000000..72654c5
+--- /dev/null
++++ b/packages/desktop/test/windows7Installer.test.mjs
+@@ -0,0 +1,46 @@
++import assert from "node:assert/strict";
++import { copyFile, link, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
++import { createRequire } from "node:module";
++import { tmpdir } from "node:os";
++import { dirname, join } from "node:path";
++import test from "node:test";
++import { patchNsisTemplates } from "../scripts/patch-nsis-install-section.mjs";
++
++const templates = join(
++  dirname(createRequire(import.meta.url).resolve("app-builder-lib/package.json")),
++  "templates",
++  "nsis",
++);
++
++test("Win7 按用户安装安全复制实际路径，保留目录覆盖规则和共享依赖原件", async (t) => {
++  const dir = await mkdtemp(join(tmpdir(), "win7-nsis-"));
++  t.after(() => rm(dir, { recursive: true, force: true }));
++  const multiUser = join(dir, "multiUser.nsh");
++  const section = join(dir, "installSection.nsh");
++  for (const file of ["multiUser.nsh", "installSection.nsh"]) {
++    await copyFile(join(templates, file), join(dir, file));
++    await link(join(dir, file), join(dir, `store-${file}`));
++  }
++  const original = await readFile(multiUser, "utf8");
++  const originalSection = await readFile(section, "utf8");
++  const restore = await patchNsisTemplates(dir, { windows7Build: true });
++  const patched = await readFile(multiUser, "utf8");
++  assert.doesNotMatch(patched, /&w\$\{NSIS_MAX_STRLEN\}/);
++  assert.match(
++    patched,
++    /SHGetKnownFolderPath[^]*lstrcpynW\(w \.r0, p r2, i \$\{NSIS_MAX_STRLEN\}\)p[^]*CoTaskMemFree[^]*!insertmacro GetDParameter/,
++  );
++  assert.equal(await readFile(join(dir, "store-multiUser.nsh"), "utf8"), original);
++  assert.equal(await readFile(join(dir, "store-installSection.nsh"), "utf8"), originalSection);
++  restore();
++  assert.equal(await readFile(multiUser, "utf8"), original);
++  assert.equal(await readFile(section, "utf8"), originalSection);
++
++  await writeFile(multiUser, "unknown template");
++  await assert.rejects(patchNsisTemplates(dir, { windows7Build: true }), /multiUser\.nsh/);
++  assert.equal(await readFile(section, "utf8"), originalSection);
++  const restoreStandard = await patchNsisTemplates(dir, { windows7Build: false });
++  assert.equal(await readFile(multiUser, "utf8"), "unknown template");
++  assert.match(await readFile(section, "utf8"), /customInstallCleanupStarted/);
++  restoreStandard();
++});
 diff --git a/packages/desktop/test/windows7Runtime.test.mjs b/packages/desktop/test/windows7Runtime.test.mjs
 new file mode 100644
 index 0000000..83dac95
@@ -644,6 +907,24 @@ index 0000000..3881eed
 +    });
 +  }
 +});
+diff --git a/packages/desktop/test/windowsCuaSupport.test.ts b/packages/desktop/test/windowsCuaSupport.test.ts
+new file mode 100644
+index 0000000..ab31b10
+--- /dev/null
++++ b/packages/desktop/test/windowsCuaSupport.test.ts
+@@ -0,0 +1,12 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { resolveCuaOsSupport } from "../src/main/cuaOsSupport.js";
++
++test("电脑控制按实际 Windows 版本判定，保留 1809 及之后系统的支持", () => {
++  for (const version of ["6.1.7601", "6.3.9600", "10.0.17762"]) {
++    assert.equal(resolveCuaOsSupport("win32", version).kind, "windows-below-minimum");
++  }
++  for (const version of ["10.0.17763", "10.0.26100"]) {
++    assert.equal(resolveCuaOsSupport("win32", version).kind, "supported");
++  }
++});
 diff --git a/packages/desktop/tsup.config.ts b/packages/desktop/tsup.config.ts
 index 98c2bcd..389e1bd 100644
 --- a/packages/desktop/tsup.config.ts
@@ -671,6 +952,50 @@ index 98c2bcd..389e1bd 100644
      outExtension: () => ({ js: ".cjs" }),
      define: createSharedDefines(),
      esbuildOptions(options) {
+diff --git a/packages/services/src/node.ts b/packages/services/src/node.ts
+index a7b9690..c00b860 100644
+--- a/packages/services/src/node.ts
++++ b/packages/services/src/node.ts
+@@ -1,8 +1,9 @@
+ /* eslint-disable max-lines -- host process 服务注册和启动装配需要集中维护，拆散后会更难追踪依赖注入顺序 */
+ // Node.js service implementations — NOT safe to import in browser code
+ import { readFileSync } from "node:fs";
+-import { homedir } from "node:os";
++import { homedir, release } from "node:os";
+ import { join } from "node:path";
++import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
+ import {
+   createNodeProviderRuntimePathEnv,
+   NodeModelSelectionConfigRepository,
+@@ -1805,16 +1806,22 @@ export function createLocalServices(options: {
+   // 先用前向引用连接 agent service 的 CUA turn tracker，避免在活跃 CUA 请求中途重启 Helper；
+   // service 创建完成后再赋值。Helper recovery 始终不能回收 Agent。
+   let hasActiveTurnRef: (() => boolean) | undefined;
+-  const isCuaEnabledForContext = (context?: CuaProductMcpServerResolverContext): boolean =>
++  // 迁移来的插件偏好仍然保留，只有当前系统能加载驱动时才启动 Helper 和注入会话凭据。
++  const cuaOsSupported = process.platform !== "win32" || supportsWindowsCuaDriver(release());
++  const isCuaEnabledForContext = (context?: CuaProductMcpServerResolverContext): boolean => {
++    if (!cuaOsSupported) return false;
+     // 保留 main 原有 gate 行为（避免回归）：dev/internal 特性开启时（ZCODE_CUA_DEV_MODE=1 或
+     // ZCODE_CUA_PRODUCT_HELPER=1）即视为启用，不依赖 config.json 显式 enable——main 的 bootstrap
+     // 用 isZCodeCuaInternalFeatureEnabled 门控 bundled plugin，与 feat 的 workspace enablement 不同。
+     // 生产路径（dev mode off）回落到官方插件 workspace enablement 判定（与 feat 一致）。
+-    isZCodeCuaInternalFeatureEnabled(process.env) ||
+-    isOfficialCuaPluginEnabledForWorkspace({
+-      env: process.env,
+-      workingDirectory: context?.workspacePath,
+-    });
++    return (
++      isZCodeCuaInternalFeatureEnabled(process.env) ||
++      isOfficialCuaPluginEnabledForWorkspace({
++        env: process.env,
++        workingDirectory: context?.workspacePath,
++      })
++    );
++  };
+   const defaultCuaProductHelperLifecycle =
+     new CuaHelperLifecycleManager<ManagedDefaultCuaProductHelper>(async (managed) => {
+       await managed.helper.host.stop();
 diff --git a/packages/services/src/setting/settingService.ts b/packages/services/src/setting/settingService.ts
 index afa9f5d..dfcf69b 100644
 --- a/packages/services/src/setting/settingService.ts
@@ -700,11 +1025,11 @@ index afa9f5d..dfcf69b 100644
 +    throw new Error("Could not back up unreadable settings", { cause: renameError });
    }
  }
-
+ 
 @@ -113,7 +115,7 @@ interface ReadSettingsResult {
    needsMigrationPersist: boolean;
  }
-
+ 
 -async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
 +async function readSettingsWithMeta({ forWrite = false } = {}): Promise<ReadSettingsResult> {
    const settingsFile = getSettingsFile();
@@ -728,7 +1053,7 @@ index afa9f5d..dfcf69b 100644
 @@ -174,6 +181,7 @@ async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
        };
      }
-
+ 
 +    if (forWrite) throw err;
      // 文件解析失败等异常兜底返回默认值
      log("read failed, returning defaults. error:", err);
@@ -966,6 +1291,150 @@ index 0000000..85d9cd5
 +    else process.env.PATH = originalPath;
 +  }
 +});
+diff --git a/packages/shared/src/platform.ts b/packages/shared/src/platform.ts
+index 14ea643..ad7fdb3 100644
+--- a/packages/shared/src/platform.ts
++++ b/packages/shared/src/platform.ts
+@@ -692,16 +692,18 @@ export const DesktopCommandIds = {
+ export type DesktopCommandId = (typeof DesktopCommandIds)[keyof typeof DesktopCommandIds];
+ 
+ /**
+- * CUA Helper 的操作系统支持态（macOS 版本门槛判定结果，主进程经
++ * CUA 的操作系统支持态（主进程经
+  * GetCuaOsSupport 下发给 renderer）。
+  * - supported：满足门槛（含非版本因素，如解析失败时按宽松处理）。
+  * - macos-below-minimum：macOS 低于承诺地板（Helper LSMinimumSystemVersion 12.0），
+  *   低版本上 Helper 会被 LaunchServices -10825 拒启，表象是授权反复无响应。
+- * - not-applicable：非 darwin 平台，无 macOS 版本门槛概念。
++ * - windows-below-minimum：系统缺少电脑控制驱动所需的接口。
++ * - not-applicable：其他平台，无此版本门槛。
+  */
+ export type CuaOsSupport =
+   | { kind: "supported" }
+   | { kind: "macos-below-minimum"; minimumMacOs: string; currentMacOs: string }
++  | { kind: "windows-below-minimum" }
+   | { kind: "not-applicable" };
+ 
+ /**
+diff --git a/packages/shared/src/runtimeEnv.ts b/packages/shared/src/runtimeEnv.ts
+index d9da56f..1f07840 100644
+--- a/packages/shared/src/runtimeEnv.ts
++++ b/packages/shared/src/runtimeEnv.ts
+@@ -26,6 +26,14 @@ export type ZCodeRuntimeEnv = "development" | "production" | "test";
+ 
+ type EnvRecord = Record<string, string | undefined>;
+ 
++/** 0.28.2 的 Windows 驱动静态导入 CreateSyntheticPointerDevice，旧系统即使找到包也无法加载。 */
++export function supportsWindowsCuaDriver(osRelease: string): boolean {
++  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(osRelease);
++  if (!match) return false;
++  const major = Number(match[1]);
++  return major > 10 || (major === 10 && Number(match[3]) >= 17763);
++}
++
+ export function isCuaDevModeRequested(env: EnvRecord = process.env): boolean {
+   const explicit = env[ZCODE_CUA_DEV_MODE_ENV_KEY]?.trim().toLowerCase();
+   return explicit === "1" || explicit === "true" || explicit === "on";
+diff --git a/packages/ui/src/i18n/locales/en-US.ts b/packages/ui/src/i18n/locales/en-US.ts
+index 351a6cd..2f2dd09 100644
+--- a/packages/ui/src/i18n/locales/en-US.ts
++++ b/packages/ui/src/i18n/locales/en-US.ts
+@@ -6800,6 +6800,8 @@ const enUS: Record<string, string> = {
+   "settings.computerUse.pluginState.retry": "Read again",
+   "settings.computerUse.pluginState.retrying": "Reading…",
+   "settings.computerUse.unsupported.title": "Computer Use is unavailable here",
++  "settings.computerUse.unsupported.windowsDescription":
++    "The Computer Use driver requires Windows 10 version 1809 or later. Your plugin settings are preserved.",
+   "settings.computerUse.unsupported.remoteDescription":
+     "Computer Use is not yet supported for SSH, WSL, Docker, or other remote environments. Switch to a local workspace.",
+   "settings.computerUse.experimental.title": "Experimental on Linux",
+diff --git a/packages/ui/src/i18n/locales/zh-CN.ts b/packages/ui/src/i18n/locales/zh-CN.ts
+index 9d6b3f0..7a9c523 100644
+--- a/packages/ui/src/i18n/locales/zh-CN.ts
++++ b/packages/ui/src/i18n/locales/zh-CN.ts
+@@ -6457,6 +6457,8 @@ const zhCN: Record<string, string> = {
+   "settings.computerUse.pluginState.retry": "重新读取",
+   "settings.computerUse.pluginState.retrying": "重新读取中…",
+   "settings.computerUse.unsupported.title": "当前环境暂不支持电脑控制",
++  "settings.computerUse.unsupported.windowsDescription":
++    "电脑控制驱动需要 Windows 10 1809 或更高版本。你原有的插件设置会保留。",
+   "settings.computerUse.unsupported.remoteDescription":
+     "Computer Use 暂不支持 SSH、WSL、Docker 或其他远端环境。请切换到本机工作区。",
+   "settings.computerUse.experimental.title": "Linux 上为实验性支持",
+diff --git a/packages/ui/src/settings/ComputerUseSection.tsx b/packages/ui/src/settings/ComputerUseSection.tsx
+index dbf300a..0377a13 100644
+--- a/packages/ui/src/settings/ComputerUseSection.tsx
++++ b/packages/ui/src/settings/ComputerUseSection.tsx
+@@ -106,12 +106,14 @@ export function ComputerUseSection({
+   const { status, settled, refresh } = useCuaPermissionStatus(path ?? null, workspaceIdentity);
+   const availableStatus = status && isCuaPermissionStatusAvailable(status) ? status : null;
+ 
+-  // macOS 版本门槛：低版本系统上 Helper 被 LaunchServices -10825 拒启，表象是授权反复无响应。
+-  // 查询一次主进程判定（GetCuaOsSupport），低于地板时渲染提示卡并隐藏授权操作区。
+-  // 查询失败按无门槛处理，不阻塞设置页；useCuaPermissionStatus 轮询保留，仅隐藏交互入口。
++  // 主进程读取真实内核版本。旧 Windows 无法加载驱动，隐藏开关但不改写已有插件偏好。
+   const [osSupport, setOsSupport] = useState<CuaOsSupport | null>(null);
+   useEffect(() => {
+-    if (!supportsLocalMacWorkspace || typeof platform.executeDesktopCommand !== "function") return;
++    if (
++      (!supportsLocalMacWorkspace && !supportsLocalWindowsWorkspace) ||
++      typeof platform.executeDesktopCommand !== "function"
++    )
++      return;
+     let cancelled = false;
+     void platform
+       .executeDesktopCommand(DesktopCommandIds.GetCuaOsSupport)
+@@ -119,12 +121,12 @@ export function ComputerUseSection({
+         if (!cancelled) setOsSupport(result as CuaOsSupport);
+       })
+       .catch(() => {
+-        /* 查询失败按无门槛处理，不阻塞设置页 */
++        if (!cancelled) setOsSupport({ kind: "not-applicable" });
+       });
+     return () => {
+       cancelled = true;
+     };
+-  }, [supportsLocalMacWorkspace, platform]);
++  }, [supportsLocalMacWorkspace, supportsLocalWindowsWorkspace, platform]);
+ 
+   const macOsBelowCuaFloor = osSupport?.kind === "macos-below-minimum";
+ 
+@@ -766,8 +768,18 @@ export function ComputerUseSection({
+     );
+   };
+ 
+-  if (!supportsComputerUseSettings) {
+-    // 远端 / Linux 环境若直接 return null，设置页只剩标题，会让用户误以为页面加载失败。
++  if (
++    supportsLocalWindowsWorkspace &&
++    !osSupport &&
++    typeof platform.executeDesktopCommand === "function"
++  ) {
++    return <p>{intl.formatMessage({ id: "settings.computerUse.pluginState.loadingTitle" })}</p>;
++  }
++
++  const windowsUnsupported =
++    supportsLocalWindowsWorkspace && osSupport?.kind === "windows-below-minimum";
++  if (!supportsComputerUseSettings || windowsUnsupported) {
++    // 远端或低版本 Windows 若直接 return null，设置页只剩标题，会让用户误以为页面加载失败。
+     // 保留入口并明确能力边界，且不渲染任何会触发本地 CUA 写操作的控件。
+     return (
+       <div className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-ui-base text-warning">
+@@ -775,9 +787,11 @@ export function ComputerUseSection({
+           {intl.formatMessage({ id: "settings.computerUse.unsupported.title" })}
+         </p>
+         <p className="mt-1 text-ui-sm text-foreground-subtle">
+-          {/* Linux 已改为「可用但实验性」，走不到这张卡片；这里只剩远端与 web 两种情形，
+-              二者共用同一句说明，不再需要按 kind 分支。 */}
+-          {intl.formatMessage({ id: "settings.computerUse.unsupported.remoteDescription" })}
++          {intl.formatMessage({
++            id: windowsUnsupported
++              ? "settings.computerUse.unsupported.windowsDescription"
++              : "settings.computerUse.unsupported.remoteDescription",
++          })}
+         </p>
+       </div>
+     );
 diff --git a/scripts/bundle-desktop-win7.mjs b/scripts/bundle-desktop-win7.mjs
 new file mode 100644
 index 0000000..f32baa2

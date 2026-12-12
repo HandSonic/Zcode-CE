@@ -692,16 +692,18 @@ export const DesktopCommandIds = {
 export type DesktopCommandId = (typeof DesktopCommandIds)[keyof typeof DesktopCommandIds];
 
 /**
- * CUA Helper 的操作系统支持态（macOS 版本门槛判定结果，主进程经
+ * CUA 的操作系统支持态（主进程经
  * GetCuaOsSupport 下发给 renderer）。
  * - supported：满足门槛（含非版本因素，如解析失败时按宽松处理）。
  * - macos-below-minimum：macOS 低于承诺地板（Helper LSMinimumSystemVersion 12.0），
  *   低版本上 Helper 会被 LaunchServices -10825 拒启，表象是授权反复无响应。
- * - not-applicable：非 darwin 平台，无 macOS 版本门槛概念。
+ * - windows-below-minimum：系统缺少电脑控制驱动所需的接口。
+ * - not-applicable：其他平台，无此版本门槛。
  */
 export type CuaOsSupport =
   | { kind: "supported" }
   | { kind: "macos-below-minimum"; minimumMacOs: string; currentMacOs: string }
+  | { kind: "windows-below-minimum" }
   | { kind: "not-applicable" };
 
 /**

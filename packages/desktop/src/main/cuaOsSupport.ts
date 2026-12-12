@@ -1,5 +1,6 @@
 import { release } from "node:os";
 import type { CuaOsSupport } from "@zcode/shared";
+import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
 
 // 承诺地板 = max(Helper Info.plist LSMinimumSystemVersion 12.0, SEA 二进制 minos 11.0)。
 // 2026-08 事故：地板检查缺位时，低版本 macOS 用户只看到授权反复无响应
@@ -15,10 +16,13 @@ function darwinMajorToMacosMajor(major: number): number {
 
 export function resolveCuaOsSupport(
   platform = process.platform,
-  darwinRelease = release(),
+  osRelease = release(),
 ): CuaOsSupport {
+  if (platform === "win32") {
+    return { kind: supportsWindowsCuaDriver(osRelease) ? "supported" : "windows-below-minimum" };
+  }
   if (platform !== "darwin") return { kind: "not-applicable" };
-  const major = Number.parseInt(darwinRelease.split(".")[0] ?? "0", 10);
+  const major = Number.parseInt(osRelease.split(".")[0] ?? "0", 10);
   if (Number.isNaN(major)) return { kind: "supported" };
   if (major < CUA_MINIMUM_DARWIN_MAJOR) {
     return {

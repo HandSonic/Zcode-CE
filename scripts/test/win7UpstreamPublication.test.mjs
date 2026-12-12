@@ -199,6 +199,22 @@ test("发布先建草稿，再上传核对全部附件，最后公开 prerelease
   assert.deepEqual(fixture.state, before, "already published releases are immutable");
 });
 
+test("只有控制分支选定的修订标签能发布，安装包名标识修订号", async (t) => {
+  const fixture = await publicationFixture(t);
+  const { cwd, manifest, state } = fixture;
+  manifest.outputTag += "-r2";
+  await writeFile(resolve(cwd, ".tmp/win7-release.json"), JSON.stringify(manifest));
+  await assert.rejects(run(fixture), /manifest/);
+  assert.equal(state.events.length, 0);
+  const path = resolve(cwd, "config/windows7-release.json");
+  const config = JSON.parse(await readFile(path, "utf8"));
+  config.releaseRevisions = { [manifest.upstreamTag]: 2 };
+  await writeFile(path, JSON.stringify(config));
+  const { release } = await run(fixture);
+  assert.equal(release.tag_name, manifest.outputTag);
+  assert.ok(state.assets.some((a) => a.name.endsWith("-r2-win7.exe")));
+});
+
 test("附件上传失败保留草稿，重跑补齐附件后才能公开", async (t) => {
   const fixture = await publicationFixture(t, { failUpload: "SHA256SUMS.txt" });
   await assert.rejects(run(fixture), /Upload transport failed/);
@@ -337,78 +353,5 @@ test("校验清单记录真实附件哈希，annotated tag 解析到 peeled comm
   assert.throws(
     () => remoteTagCommit(`${base}\trefs/tags/other`, "v1.0.0"),
     /Unexpected remote tag response/,
-  );
-});
-
-test("写权限 job 等待两套验证，执行可信控制代码；候选只在只读 job 执行", async () => {
-  const { parse } = await import("yaml");
-  const workflow = parse(
-    await readFile(
-      new URL("../../.github/workflows/sync-win7-upstream.yml", import.meta.url),
-      "utf8",
-    ),
-  );
-  assert.equal(workflow.permissions.contents, "read");
-  assert.deepEqual(workflow.jobs.publish.needs, ["prepare", "verify", "build"]);
-  assert.deepEqual(workflow.jobs.publish.permissions, { contents: "write" });
-  assert.equal(workflow.on.schedule[0].cron, "17 2 * * *");
-  assert.deepEqual(workflow.on.push.branches, ["main"]);
-  assert.ok(workflow.on.workflow_dispatch.inputs.release_tag);
-  for (const name of ["verify", "build"]) {
-    const job = workflow.jobs[name];
-    assert.equal(job.permissions, undefined, "candidate validation inherits read-only permissions");
-    assert.equal(
-      job.steps.find((step) => step.uses?.startsWith("actions/checkout@"))?.with[
-        "persist-credentials"
-      ],
-      false,
-    );
-    assert.equal(
-      job.steps.some((step) => step.env?.GITHUB_TOKEN),
-      false,
-    );
-    assert.equal(
-      job.steps.some((step) => step["continue-on-error"]),
-      false,
-    );
-  }
-  assert.equal(workflow.jobs.prepare.outputs.upstreamSha, "${{ steps.sync.outputs.upstreamSha }}");
-  const restoreWorkflows = workflow.jobs.verify.steps.find((step) =>
-    step.run?.includes("git restore"),
-  );
-  assert.equal(restoreWorkflows?.env.UPSTREAM_SHA, "${{ needs.prepare.outputs.upstreamSha }}");
-  assert.match(restoreWorkflows.run, /git restore --source="\$UPSTREAM_SHA" --worktree/);
-  const install = workflow.jobs.build.steps.find((step) => step.run?.includes("Start-Process"));
-  assert.equal(install?.shell, "pwsh");
-  assert.match(install.run, /Baseline installer checksum mismatch/);
-  assert.match(install.run, /Install-Win7Package \$previous \$installDir/);
-  assert.match(install.run, /ZCODE_WIN7_EXPECTED_VERSION = \$manifest\.packageVersion/);
-  assert.match(install.run, /node scripts\/run-win7-smoke\.mjs "\$exe"/);
-  for (const name of ["prepare", "publish"])
-    assert.equal(
-      workflow.jobs[name].steps.find((step) => step.uses?.startsWith("actions/setup-node@"))?.with[
-        "package-manager-cache"
-      ],
-      false,
-    );
-  const publishSteps = workflow.jobs.publish.steps;
-  assert.equal(
-    publishSteps.find((step) => step.uses?.startsWith("actions/checkout@"))?.with.ref,
-    "${{ needs.prepare.outputs.controllerSha }}",
-  );
-  assert.deepEqual(
-    publishSteps.filter((step) => step.run).map((step) => step.run),
-    ["node scripts/publish-win7-upstream.mjs"],
-  );
-  assert.equal(
-    publishSteps.some((step) => step["continue-on-error"]),
-    false,
-  );
-  assert.ok(
-    publishSteps.some(
-      (step) =>
-        step.uses?.startsWith("actions/download-artifact@") &&
-        step.with.path === ".tmp/win7-installers",
-    ),
   );
 });

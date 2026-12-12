@@ -1,4 +1,5 @@
 /* eslint-disable max-lines -- shared node_repl host 的 worker、CUA bridge 和生命周期必须保持同一边界。 */
+import { release } from "node:os";
 import { resolve } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { INVALID_PARAMS, Server, type Tool } from "@modelcontextprotocol/server";
@@ -15,6 +16,7 @@ import {
   type NodeReplRunResult,
 } from "@zcode/core/repl";
 import { createComputerUseRuntime, type ComputerUseRuntime } from "@zcode/zcode-cua";
+import { supportsWindowsCuaDriver } from "@zcode/shared/runtime-env";
 import { z } from "zod";
 import { createBrowserBridgeGlobals, type ActiveNodeReplCall } from "./browser-bridge.js";
 import {
@@ -396,6 +398,8 @@ export function captureComputerUseRuntimeFromEnvironment(
   // 取值口径与 plugin-host-command.ts 一致（严格等于 "1"）：宿主只在确实要提供
   // Computer Use 时才注入该值，写成 "0" 或空串都视为不提供。
   if (env.ZCODE_CUA_NODE_REPL_HOST !== "1") return undefined;
+  // 独立启动或复用旧宿主环境时也检查系统版本，包可解析不意味着原生驱动可加载。
+  if (process.platform === "win32" && !supportsWindowsCuaDriver(release())) return undefined;
   // 护栏：驱动**解析不到**时不要报告「CUA 可用」。
   //
   // 为什么必须在这里探测：`createComputerUseRuntime` 总是返回一个对象，而驱动是懒加载

@@ -6800,6 +6800,8 @@ const enUS: Record<string, string> = {
   "settings.computerUse.pluginState.retry": "Read again",
   "settings.computerUse.pluginState.retrying": "Reading…",
   "settings.computerUse.unsupported.title": "Computer Use is unavailable here",
+  "settings.computerUse.unsupported.windowsDescription":
+    "The Computer Use driver requires Windows 10 version 1809 or later. Your plugin settings are preserved.",
   "settings.computerUse.unsupported.remoteDescription":
     "Computer Use is not yet supported for SSH, WSL, Docker, or other remote environments. Switch to a local workspace.",
   "settings.computerUse.experimental.title": "Experimental on Linux",

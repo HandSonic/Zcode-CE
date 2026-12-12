@@ -6457,6 +6457,8 @@ const zhCN: Record<string, string> = {
   "settings.computerUse.pluginState.retry": "重新读取",
   "settings.computerUse.pluginState.retrying": "重新读取中…",
   "settings.computerUse.unsupported.title": "当前环境暂不支持电脑控制",
+  "settings.computerUse.unsupported.windowsDescription":
+    "电脑控制驱动需要 Windows 10 1809 或更高版本。你原有的插件设置会保留。",
   "settings.computerUse.unsupported.remoteDescription":
     "Computer Use 暂不支持 SSH、WSL、Docker 或其他远端环境。请切换到本机工作区。",
   "settings.computerUse.experimental.title": "Linux 上为实验性支持",

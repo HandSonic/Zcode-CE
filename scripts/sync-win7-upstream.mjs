@@ -33,10 +33,11 @@ export async function git(cwd, args, env = {}) {
   ).stdout.trim();
 }
 
-export function releaseTagName(tag) {
+export function releaseTagName(tag, revision = 1) {
   if (!/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(tag))
     throw new Error(`Unsupported release tag: ${tag}`);
-  return `win7-${tag}`;
+  if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid Win7 revision");
+  return revision === 1 ? `win7-${tag}` : `win7-${tag}-r${revision}`;
 }
 
 export function sourceMarker(manifest) {
@@ -212,8 +213,9 @@ export async function prepareWin7Release({
   let selected;
   let manifest;
   let upgradeFrom;
-  for (const release of releases) {
-    const outputTag = releaseTagName(release.tag_name);
+  history: for (const release of releases) {
+    const target = config.releaseRevisions?.[release.tag_name] ?? 1;
+    releaseTagName(release.tag_name, target);
     await git(cwd, [
       "fetch",
       "--no-tags",
@@ -224,52 +226,57 @@ export async function prepareWin7Release({
       "rev-parse",
       "refs/remotes/win7-release/source^{commit}",
     ]);
-    manifest = {
-      schemaVersion: 1,
-      upstreamRepository: UPSTREAM_REPOSITORY,
-      upstreamReleaseId: release.id,
-      upstreamTag: release.tag_name,
-      upstreamCommit,
-      upstreamPublishedAt: release.published_at,
-      upstreamUrl: release.html_url,
-      outputTag,
-      controllerCommit: controllerSha,
-      runUrl: `https://github.com/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
-    };
-    let existing;
-    try {
-      existing = await api(
-        `/repos/${env.GITHUB_REPOSITORY}/releases/tags/${encodeURIComponent(outputTag)}`,
-      );
-    } catch (error) {
-      if (error.status !== 404) throw error;
+    // 同一上游版本的安装器修订必须保留原标签。沿用已验过的前一份安装包作为升级基线。
+    for (let revision = 1; revision <= target; revision++) {
+      const outputTag = releaseTagName(release.tag_name, revision);
+      manifest = {
+        schemaVersion: 1,
+        upstreamRepository: UPSTREAM_REPOSITORY,
+        upstreamReleaseId: release.id,
+        upstreamTag: release.tag_name,
+        upstreamCommit,
+        upstreamPublishedAt: release.published_at,
+        upstreamUrl: release.html_url,
+        outputTag,
+        controllerCommit: controllerSha,
+        runUrl: `https://github.com/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
+      };
+      let existing;
+      try {
+        existing = await api(
+          `/repos/${env.GITHUB_REPOSITORY}/releases/tags/${encodeURIComponent(outputTag)}`,
+        );
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+      if (!assertPublishedRelease(existing, manifest)) {
+        if (revision < target) throw new Error(`Missing previous Win7 revision: ${outputTag}`);
+        if (requestedTag && release.tag_name !== requestedTag) continue history;
+        selected = release;
+        break history;
+      }
+      const refs = await git(cwd, [
+        "ls-remote",
+        "origin",
+        `refs/tags/${outputTag}`,
+        `refs/tags/${outputTag}^{}`,
+      ]);
+      const lines = refs
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.split(/\s+/));
+      const actual =
+        lines.find(([, ref]) => ref === `refs/tags/${outputTag}^{}`)?.[0] ||
+        lines.find(([, ref]) => ref === `refs/tags/${outputTag}`)?.[0];
+      if (actual !== existing.target_commitish)
+        throw new Error("Published Win7 tag moved or disappeared; refusing to skip it");
+      const installer = existing.assets.find((asset) => asset.name.endsWith("-win7.exe"));
+      upgradeFrom = {
+        tag: outputTag,
+        installerName: installer.name,
+        sha256: installer.digest.slice("sha256:".length),
+      };
     }
-    if (!assertPublishedRelease(existing, manifest)) {
-      if (requestedTag && release.tag_name !== requestedTag) continue;
-      selected = release;
-      break;
-    }
-    const refs = await git(cwd, [
-      "ls-remote",
-      "origin",
-      `refs/tags/${outputTag}`,
-      `refs/tags/${outputTag}^{}`,
-    ]);
-    const lines = refs
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => line.split(/\s+/));
-    const actual =
-      lines.find(([, ref]) => ref === `refs/tags/${outputTag}^{}`)?.[0] ||
-      lines.find(([, ref]) => ref === `refs/tags/${outputTag}`)?.[0];
-    if (actual !== existing.target_commitish)
-      throw new Error("Published Win7 tag moved or disappeared; refusing to skip it");
-    const installer = existing.assets.find((asset) => asset.name.endsWith("-win7.exe"));
-    upgradeFrom = {
-      tag: outputTag,
-      installerName: installer.name,
-      sha256: installer.digest.slice("sha256:".length),
-    };
   }
   if (!selected) return { changed: false, controllerSha, controlBranch };
   const candidateDir = resolve(cwd, ".tmp/win7-release-candidate");
@@ -303,6 +310,7 @@ export async function prepareWin7Release({
       upstreamSha: result.upstreamSha,
       upstreamTag: selected.tag_name,
       outputTag: manifest.outputTag,
+      installModes: JSON.stringify(upgradeFrom ? ["clean", "upgrade"] : ["clean"]),
     };
   } finally {
     await git(cwd, ["worktree", "remove", "--force", candidateDir]);
