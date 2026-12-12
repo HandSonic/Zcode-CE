@@ -155,6 +155,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   runtimeState,
   persistedSessionCount,
   lastActivityAt,
+  displayNameOverride,
   isRegistryDerived = false,
 }: {
   tab: WorkspaceTabState;
@@ -195,6 +196,8 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   /** 持久层会话数（注册表事实）。 */
   persistedSessionCount?: number | null;
   lastActivityAt?: number | null;
+  /** B′ 展示名：用户覆盖优先于 tab.label（仅展示，不影响身份/路径）。 */
+  displayNameOverride?: string;
   /**
    * 本行由服务端注册表派生（本客户端设置里没有它）。不是真 tab：
    * 关闭按钮等「对 tab 操作」的入口必须隐藏，点开走 onOpenRegistryWorkspace。
@@ -247,7 +250,10 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
     isDisconnectedRemoteWorkspace && reconnectingRemoteWorkspaceKeys.includes(remoteWorkspaceKey),
   );
   const remoteWorkspaceError = remoteWorkspaceErrorByWorkspaceKey[remoteWorkspaceKey];
-  const workspaceSidebarLabel = formatRemoteWorkspaceDisplayLabel(tab.label, tab.remoteTarget);
+  const workspaceSidebarLabel = formatRemoteWorkspaceDisplayLabel(
+    displayNameOverride?.trim() || tab.label,
+    tab.remoteTarget,
+  );
   const sshWorkspaceTooltipDetails = getSshWorkspaceTooltipDetails(tab);
   const reconnectRuntimeLogs =
     reconnectingRemoteWorkspaceLogsByWorkspaceKey[remoteWorkspaceKey] ?? [];
@@ -470,7 +476,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
 
       onOpenFileTree({
         workspacePath: tab.workspacePath,
-        workspaceName: tab.label,
+        workspaceName: displayNameOverride?.trim() || tab.label,
         workspaceIdentity: tab.workspaceIdentity,
         workspaceRemoteSessionId: tab.remoteSessionId,
       });
@@ -788,7 +794,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
        * 「未启动」徽标已移除（fix.2 / Task F1）。
        *
        * 为什么删：徽标挂在工作区行上，而 runtime 是按工作区懒启动的，所以首屏几乎每行都带它
-       * （实测 29 行里 28 行带徽标，见 .reverse/40-remote-control/M1-CRITERIA-3-4.md:37）。
+       * （实测 29 行里 28 行带徽标，见 .local/reports/remote/workspace-registry-m1/M1-CRITERIA-3-4.md:37）。
        * 一个恒亮、几乎人人有份的徽标不携带信息，只会变成噪音。
        *
        * 为什么可以删而不会退回「以为会话丢了」：列会话不需要 runtime（数据在 SQLite），

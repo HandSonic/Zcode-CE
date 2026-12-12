@@ -77,6 +77,8 @@ import type {
   ZCodeWorkspaceGenerateTextResult,
   ZCodeWorkspaceGenerateTextParams,
   ZCodeWorkspaceHookTrustGrantResult,
+  ZCodeWorkspaceMcpTrustResult,
+  WorkspaceMcpTrustDecision,
   ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type {
@@ -90,6 +92,7 @@ import type {
   CuaPermissionObservation,
   ConversationRowTarget,
   HelloMessage,
+  SessionsIndexReconcileResult,
   SessionsIndexTopicWireCandidate,
   V4AttachmentBeginResult,
   V4AttachmentChunkResult,
@@ -247,6 +250,11 @@ export interface ZCodeAgentCreateSessionParams extends ZCodeAgentWorkspaceTarget
   toolAllowlist?: string[];
   toolDenylist?: string[];
   importedHistory?: ZCodeSessionImportHistory;
+  /**
+   * X16 附加目录：模型可见范围与技能/命令根的扩展。optional；缺省即无附加目录。
+   * 旧 CLI 的 strict schema 不认时由 compat 重试省略（见 SessionCreateCompatField）。
+   */
+  additionalDirectories?: string[];
 }
 
 export interface ZCodeAgentListSessionsParams extends ZCodeAgentWorkspaceTarget {
@@ -620,7 +628,7 @@ export type ZCodeAgentServiceEvent =
   | { type: "userInput.request"; request: ZCodeUserInputRequestParams }
   // start-plan 的模型请求需要渲染层求解阿里云验证码后回传运行时请求头。
   // 与 permission/userInput 同族：host 是转发方，渲染层是唯一的求解方与应答方；
-  // 详见 docs/development/130-start-plan-captcha-spec.md §4.2/§4.3。
+  // 详见 docs/development/start-plan-captcha.md §4.2/§4.3。
   | {
       type: "providerRuntimeHeaders.request";
       request: ZCodeProviderRuntimeHeadersRequestParams;
@@ -688,6 +696,8 @@ export interface IZCodeAgentService {
   grantWorkspaceHookTrust(
     params: ZCodeAgentGrantWorkspaceHookTrustParams,
   ): Promise<ZCodeWorkspaceHookTrustGrantResult>;
+  /** 工作区 MCP 声明的信任决定；Agent 侧校验摘要，不一致时拒绝（不静默接受旧摘要）。 */
+  setWorkspaceMcpTrust(params: WorkspaceMcpTrustDecision): Promise<ZCodeWorkspaceMcpTrustResult>;
   listMcpServerStatuses(params: ZCodeAgentListMcpServerStatusesParams): Promise<ZCodeMcpListResult>;
   // Modified by ZCode: 增量自上游 aac47556——插件 UI（plugin-ui）服务族的 agent 通道。
   /** 插件 UI：读取插件 MCP 的 ui:// 资源；走 session 所在 workspace agent 进程。 */
@@ -992,6 +1002,13 @@ export interface IZCodeAgentService {
   ): Event<ConversationTelemetryFact>;
   /** 当前窗口全部本地 live task 的 CUA 权限观察；历史、远程与 replayable 不在此事件面。 */
   onDynamicCuaPermissionObservation(): Event<ZCodeAgentCuaPermissionObservation>;
+  /**
+   * sessions-index：只读 CLI 持久事实（exists/deleted + 摘要），供索引漂移校准。
+   * 不恢复会话运行实例；旧 CLI 不提供该能力时缺席，调用方按能力探测跳过。
+   */
+  reconcileSessionsIndexV4?(
+    params: ZCodeAgentWorkspaceTarget & { sessionIds: string[] },
+  ): Promise<SessionsIndexReconcileResult>;
   // ── sessions-index 通道（列表活性）──
   subscribeSessionsIndexV4(
     params: ZCodeAgentSessionsIndexSubscribeParams,

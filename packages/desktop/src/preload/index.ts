@@ -47,6 +47,7 @@ import type {
   Locale,
   OAuthStateRegistration,
   OpenInEditorOptions,
+  FileApplicationTarget,
   RemoteTarget,
   TaskNotificationPayload,
   RendererHeapSample,
@@ -63,6 +64,7 @@ import type {
   PrintPageToPdfResult,
   SSHConfigAliasOption,
   RemoteConnectionRuntimeLog,
+  RemoteDaemonStatusChangedEvent,
   WindowControlsOverlayMetrics,
   WindowControlsOverlayReadyPayload,
   CreateTempTextAttachmentRequest,
@@ -272,6 +274,9 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 打开系统目录选择框，返回选中路径或 null */
   selectDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke(PlatformChannels.SelectDirectory),
+  /** 打开系统目录选择框（多选），返回选中目录路径；取消时返回空数组 */
+  selectDirectories: (): Promise<string[]> =>
+    ipcRenderer.invoke(PlatformChannels.SelectDirectories),
   /** 打开系统文件选择框，返回选中文件路径或 null */
   selectFile: (): Promise<string | null> => ipcRenderer.invoke(PlatformChannels.SelectFile),
   /** 打开系统多文件选择框，返回选中文件路径；取消时返回空数组 */
@@ -335,6 +340,13 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.on(PlatformChannels.RemoteConnectionLog, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.RemoteConnectionLog, handler);
   },
+  /** 订阅远端 daemon 连接状态变化，返回 disposer */
+  onRemoteDaemonStatusChanged: (callback: (event: RemoteDaemonStatusChangedEvent) => void) => {
+    const handler = (_event: unknown, payload: unknown) =>
+      callback(payload as RemoteDaemonStatusChangedEvent);
+    ipcRenderer.on(PlatformChannels.RemoteDaemonStatusChanged, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.RemoteDaemonStatusChanged, handler);
+  },
   /** 订阅当前窗口内远程 session 关闭事件，返回 disposer */
   onRemoteSessionClosed: (callback: (event: RemoteSessionClosedEvent) => void) => {
     const handler = (_event: unknown, payload: unknown) =>
@@ -366,12 +378,6 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.on(PlatformChannels.FocusTab, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.FocusTab, handler);
   },
-  /** 注册 main 进程触发新建 tab 的回调，返回 disposer */
-  onNewTab: (callback: () => void): (() => void) => {
-    const handler = () => callback();
-    ipcRenderer.on(PlatformChannels.NewTab, handler);
-    return () => ipcRenderer.removeListener(PlatformChannels.NewTab, handler);
-  },
   /** 注册 main 进程请求关闭当前上下文的回调，返回 disposer */
   onCloseActiveContextRequest: (callback: () => void): (() => void) => {
     const handler = () => callback();
@@ -385,6 +391,17 @@ contextBridge.exposeInMainWorld("zcode", {
     return () => ipcRenderer.removeListener(PlatformChannels.OpenBrowserUrl, handler);
   },
   /** 注册 agent 首次 browser 命令建好受控 view 的回调（自动开 browser-use tab），返回 disposer */
+  /** guest 内发生下载（will-download）时通知 renderer，用于区分下载与导航失败 */
+  onBrowserViewDownloadStarted: (
+    callback: (payload: { webContentsId: number; urls: string[] }) => void,
+  ): (() => void) => {
+    const handler = (_event: unknown, payload: { webContentsId: number; urls: string[] }) =>
+      callback(payload);
+    ipcRenderer.on(PlatformChannels.BrowserViewDownloadStarted, handler);
+    return () => {
+      ipcRenderer.removeListener(PlatformChannels.BrowserViewDownloadStarted, handler);
+    };
+  },
   onBrowserViewReady: (
     callback: (payload: {
       workspaceKey: string;
@@ -777,6 +794,12 @@ contextBridge.exposeInMainWorld("zcode", {
   quitAndInstallUpdate: () => ipcRenderer.invoke(PlatformChannels.QuitAndInstallUpdate),
   /** 获取已安装的编辑器/终端列表（含图标） */
   getInstalledEditors: () => ipcRenderer.invoke(PlatformChannels.GetInstalledEditors),
+  /** 枚举本机文件关联应用（「打开方式」）；平台不支持时返回空数组 */
+  getFileApplications: (target: FileApplicationTarget) =>
+    ipcRenderer.invoke(PlatformChannels.GetFileApplications, target),
+  /** 用指定系统关联应用打开本机文件 */
+  openFileWithApplication: (applicationId: string, target: FileApplicationTarget) =>
+    ipcRenderer.invoke(PlatformChannels.OpenFileWithApplication, { applicationId, target }),
   getApplicationIcon: (request: string | ApplicationIconRequest) =>
     ipcRenderer.invoke(PlatformChannels.GetApplicationIcon, request),
   /** 用指定编辑器打开路径 */

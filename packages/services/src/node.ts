@@ -13,6 +13,7 @@ import { getAppConfigDir as resolveAppConfigDir } from "./paths.js";
 import {
   buildLocalMediaPreviewUrl,
   isProviderProvisioningAccountCredentialKey,
+  resolveWorkspaceAdditionalDirectories as resolveWorkspaceAdditionalDirectoriesSetting,
   type ProviderProvisioningTrigger,
 } from "@zcode/shared";
 
@@ -56,6 +57,12 @@ export type {
   FsFaultRuleConfig,
   InjectedFsFaultError,
 } from "./fs/fsFaultInjection.js";
+// config.json 多写入方共用的「严格读取 + 写前重读 + 原子替换（0600）」（主进程 MCP 设置页也用）。
+export {
+  JsonObjectFileUnreadableError,
+  readJsonObjectFileForUpdate,
+  updateJsonObjectFile,
+} from "./fs/atomicFileUtils.js";
 export {
   setDataBaseDir,
   getDataBaseDir,
@@ -457,6 +464,13 @@ import {
   createWorkspaceRegistryService,
   IWorkspaceRegistryService,
 } from "./session/workspaceRegistry.js";
+import { IWorkspaceMaintenanceService } from "./workspace-maintenance/contract.js";
+import {
+  createFilesMaintenancePort,
+  createSettingsMaintenancePort,
+  createSqliteWorkspaceMaintenancePort,
+  createWorkspaceMaintenance,
+} from "./workspace-maintenance/index.js";
 import { OffPeakTaskService } from "./session/offPeakTaskService.js";
 import { OffPeakTaskRepo } from "./session/offPeakTaskRepo.js";
 import { createOffPeakServerClient } from "./session/offPeakServerClient.js";
@@ -1737,6 +1751,8 @@ export function createLocalServices(options: {
   const mcpSyncService = createMcpSyncService({
     // mcp/list 的 host 消费点收拢到 mcpSync 服务；真实状态检查仍在 agent 进程。
     listMcpServerStatuses: (params) => zcodeAgentService.listMcpServerStatuses(params),
+    // 工作区 MCP 信任决定同样只能在 agent 进程落盘：Declaration 摘要由它校验。
+    setWorkspaceMcpTrust: (params) => zcodeAgentService.setWorkspaceMcpTrust(params),
   });
   const pluginSyncService = createPluginSyncService();
   // Modified by ZCode: 增量自上游 aac47556——plugin-ui 桥服务族装配。
@@ -2373,6 +2389,8 @@ export function createLocalServices(options: {
                 settings.askUserQuestionAutoResolutionEnabled !== false,
               nativeSearchEnhancementsEnabled: settings.nativeSearchEnhancementsEnabled !== false,
               memoryEnabled: settings.memoryEnabled === true,
+              // F14：工具搜索模式随 runtime-materialization 下发；缺席（老配置）= off。
+              ...(settings.toolSearchMode ? { toolSearchMode: settings.toolSearchMode } : {}),
               modelContextBudgetStrategy,
               // 工具与权限页的危险命令策略。缺席即严格（CLI 侧解释），所以这里原样透传
               // undefined 而不是补一份默认值 —— 补默认值会让"用户没配过"与"用户显式选了严格"
@@ -2384,6 +2402,16 @@ export function createLocalServices(options: {
                 ? { integratedTerminalShell: settings.integratedTerminalShell }
                 : {}),
             };
+          },
+          // X16：冷恢复订阅按工作区下发附加目录；与 composer/中枢同一份设置来源。
+          // desktop-attached-remote 不注入：远端 Host 自己持有设置，本地路径对远端无意义。
+          resolveWorkspaceAdditionalDirectories: async (workspaceKey: string) => {
+            const settings = await settingService.get();
+            const list = resolveWorkspaceAdditionalDirectoriesSetting(
+              settings.workspaceAdditionalDirectories,
+              workspaceKey,
+            );
+            return list.length > 0 ? list : undefined;
           },
         }),
   });
@@ -2610,6 +2638,32 @@ export function createLocalServices(options: {
       }),
     )
     .register(IClientScenesService, createClientScenesService({ apiClient }))
+    .register(
+      IWorkspaceMaintenanceService,
+      // 工作区删除与数据清理（F7 后半）：自身持一个 tasks-index 句柄（一次性破坏性操作，
+      // busy_timeout + 既有 WAL 与宿主连接并存），登记进关闭链；顺序在服务内部固定为
+      // 「先删数据、注册表行最后删」。
+      (() => {
+        const maintenancePort = createSqliteWorkspaceMaintenancePort();
+        sqliteReposToClose.push(maintenancePort);
+        const maintenanceLogger = createServiceLogger("workspace-maintenance");
+        return createWorkspaceMaintenance({
+          database: maintenancePort,
+          activity: maintenancePort,
+          files: createFilesMaintenancePort(),
+          settings: createSettingsMaintenancePort({
+            read: () => settingService.get(),
+            update: (patch) => settingService.update(patch),
+          }),
+          audit: {
+            record: async (entry) => {
+              // 本地审计：只进服务日志，不上报（spec §5）。
+              maintenanceLogger.info("workspace maintenance", entry);
+            },
+          },
+        });
+      })(),
+    )
     .register(
       IWorkspaceRegistryService,
       // 工作区注册表（M1.3）：宿主只提供「怎么拿条目」，服务本身是纯计算。

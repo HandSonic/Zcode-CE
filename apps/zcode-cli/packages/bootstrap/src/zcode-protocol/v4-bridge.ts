@@ -1,4 +1,8 @@
 import { readBackgroundBashOutputFromOwner } from "./background-work-owner.js";
+import {
+  normalizeStoredTitleSource,
+  reconcileStoredSessions,
+} from "./sessions-index-reconcile.js";
 // v4 网关 binder。
 // 定位：ConversationV4Gateway 是域无关的通道运行时，本文件把它绑到协议服务器上下文：
 // - 帧出口 = context.notify（stdio NDJSON notification，与旧 session/event 同一条管道并存）；
@@ -24,7 +28,6 @@ import {
   type ConversationInputIntent,
   type V4ConversationFileChangesResult,
   type V4ConversationFileRewindPreviewResult,
-  type SessionSummary,
 } from "@zcode/shared/zcode-protocol-v4";
 import { V4CommandExecutor } from "../zcode-protocol-v4/commands/executor.js";
 import { V4QueuePromotionLeaseUnavailableError } from "../zcode-protocol-v4/commands/handlers/queue.js";
@@ -102,14 +105,6 @@ import type {
   ZCodeProtocolSessionRecord,
 } from "./server-types.js";
 import { createProtocolLogger } from "./server-types.js";
-
-function normalizeStoredTitleSource(
-  source: string | undefined,
-): NonNullable<SessionSummary["titleSource"]> {
-  if (source === "custom") return "custom";
-  if (source === "default") return "default";
-  return "generated";
-}
 
 function sessionUsageSeedFromRuntimeContextUsage(
   contextUsage: ZCodeSessionContextUsage | undefined,
@@ -1105,6 +1100,7 @@ export function createConversationV4Gateway(
     // createSession op 内（半初始化 record 的回收顺序修过 bug，不重复实现）。
     // 语义决策（draft persistence / firstInput 走原生 prompt turn）在原生 handler。
     createSessionRecord: async ({
+      additionalDirectories,
       workspaceId,
       mcpServers,
       offPeakToolEnabled,
@@ -1120,6 +1116,9 @@ export function createConversationV4Gateway(
       // shared parser 统一兼容 WSL legacy 与显式 user identity；非远程格式继续按
       // 本地 workspacePath 处理。
       const created = await createSessionRecordForV4(context, {
+        // X16：与 legacy session/create 等价透传——附加目录决定环境 prompt 与技能/命令发现，
+        // 缺了它 V4 创建的会话比 legacy 少一段上下文。
+        ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
         workspace: resolveWorkspaceRefFromId(workspaceId),
         // 一律 deferred（draft 不进 sqlite）；提升时机归原生 prompt-turn。
         persistence: "deferred",
@@ -1467,6 +1466,7 @@ export function createConversationV4Gateway(
       sessionId,
       resumeThoughtLevel,
       workspace?: ZCodeWorkspaceRef,
+      additionalDirectories?: string[],
     ) => {
       const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
       if (!persisted) {
@@ -1485,6 +1485,9 @@ export function createConversationV4Gateway(
           // session.path 可能是规范化后的执行 cwd，不能覆盖当前 attachment
           // 已知的 workspace 身份。旧 session 没有 attachment 上下文时仍走原有持久化回退。
           ...(workspace ? { workspace } : {}),
+          // X16/Y19：冷恢复要把附加目录一起带回 runtime，否则重启后模型可见范围缩小。
+          // 只透传宿主显式给出的值：缺席 = 旧宿主，保持原有恢复结果。
+          ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
           ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
         },
         { reusePersistedMessages: true },
@@ -1583,6 +1586,14 @@ export function createConversationV4Gateway(
     // ── workspace-config hook（配置目录订阅种子；live session 快路径，避免临时 app）──
     getWorkspaceConfig: (workspaceId) => buildLiveWorkspaceConfigStateV4(context, workspaceId),
     getStoredSessionSummaries: loadStoredSessionSummaries,
+    // sessions-index reconcile：按明确 ID 读持久 store，绝不激活 runtime（查询面只取
+    // getSession）。store 缺席是宿主装配缺件，必须报错——静默返回空结果会让桌面把
+    // 全部在册会话当成"不存在"。
+    reconcileSessions: async ({ workspaceId, sessionIds }) => {
+      const store = context.deps.sessionStore;
+      if (!store) throw new Error("Session store is unavailable");
+      return reconcileStoredSessions({ store, workspaceId, sessionIds });
+    },
     refreshLegacySessionSummaries: (workspaceId, legacyTaskIds) =>
       parseRemoteWorkspaceIdentity(workspaceId)
         ? loadStoredSessionSummaries(workspaceId, legacyTaskIds)

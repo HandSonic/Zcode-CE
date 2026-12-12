@@ -102,6 +102,21 @@ export interface BrowserViewCloseTabRequest {
 
 export const LOCAL_MEDIA_PREVIEW_SCHEME = "zcode-media";
 
+/** 系统关联应用（「打开方式」菜单的一项）。身份只下发摘要 id，真实路径不跨 IPC。 */
+export interface FileApplicationInfo {
+  id: string;
+  name: string;
+  iconDataUrl?: string;
+  isDefault: boolean;
+}
+
+export interface FileApplicationTarget {
+  path: string;
+  pathKind: "file" | "directory";
+  workspaceIdentity?: string;
+  remoteTarget?: OpenInEditorRemoteTarget;
+}
+
 export function buildLocalMediaPreviewUrl(path: string): string {
   const url = new URL(`${LOCAL_MEDIA_PREVIEW_SCHEME}://local/preview`);
   url.searchParams.set("path", path);
@@ -411,7 +426,7 @@ export interface DesktopWindowChromeState {
 
 // Modified by ZCode: 自上游 aac47556 (Apache-2.0) 增量并入(F10)。
 /**
- * 桌面端「关闭驻留托盘」能力(spec:docs/development/151-linux-close-to-tray.md)。
+ * 桌面端「关闭驻留托盘」能力(spec:docs/development/linux-tray.md)。
  * Linux 上取决于 session DBus 是否有 StatusNotifierWatcher(KDE/XFCE 原生有,
  * GNOME 需 AppIndicator 扩展);Windows 固定 supported=true;macOS/Web 不查询。
  */
@@ -426,6 +441,52 @@ export interface RemoteServiceSession {
   sessionId: string;
 }
 
+/**
+ * 远端常驻 daemon 的身份。generation/pid 变化即代表 daemon 重启过（会话全丢）。
+ * 放在 shared 是因为它是 host（产生）、main（转发）、renderer（展示）三方共用的结构，
+ * 各自复制一份会让「状态到底是什么」出现多个真相。
+ */
+export interface RemoteDaemonIdentity {
+  serverId: string;
+  generation?: number;
+  pid?: number;
+  /** <serverRoot>/run/core.log；排障入口。 */
+  coreLogPath?: string;
+}
+
+/** 远端 daemon 连接状态机对外的一手状态（UI 按 kind 出文案与动作）。 */
+export type RemoteDaemonReconnectState =
+  | { kind: "connected"; identity: RemoteDaemonIdentity }
+  /** 重连中：第 attempt 次（1-based），本次尝试前等待了 nextDelayMs。 */
+  | {
+      kind: "reconnecting";
+      attempt: number;
+      maxAttempts: number;
+      nextDelayMs: number;
+      reason: string;
+    }
+  /**
+   * 传输已重连、正在把新连接挂回窗口（renderer 侧端口换代）。
+   * 这一步成功才算 recovered；失败必须降级为 needs-rebuild。
+   */
+  | { kind: "reattaching"; reason: string }
+  /** 重连成功、re-attach 完成且 generation/pid 未变 ⇒ 同一 daemon，会话仍在。 */
+  | { kind: "recovered"; identity: RemoteDaemonIdentity }
+  /** daemon 重启过：会话全丢，需要重开会话。 */
+  | {
+      kind: "needs-rebuild";
+      reason: string;
+      previous: { generation?: number; pid?: number };
+      current: { generation?: number; pid?: number };
+      identity: RemoteDaemonIdentity;
+      coreLogPath?: string;
+    }
+  /** 重试耗尽或不可重试：已断开。 */
+  | { kind: "disconnected"; reason: string; coreLogPath?: string };
+
+export interface RemoteDaemonStatusChangedEvent {
+  state: RemoteDaemonReconnectState;
+}
 export interface RemoteConnectionRuntimeLog {
   label: string;
   requestId?: string;
@@ -728,6 +789,8 @@ export interface IPlatformService {
 
   /** 打开系统目录选择框，返回选中路径或 null */
   selectDirectory(): Promise<string | null>;
+  /** 打开系统目录选择框（多选），返回选中的目录路径；取消时返回空数组 */
+  selectDirectories?(): Promise<string[]>;
 
   /** 打开系统文件选择框，返回选中文件路径或 null */
   selectFile(): Promise<string | null>;
@@ -823,6 +886,14 @@ export interface IPlatformService {
 
   /** 订阅远程 workspace session 关闭事件，返回 disposer */
   onRemoteSessionClosed(handler: (event: RemoteSessionClosedEvent) => void): () => void;
+
+  /**
+   * 订阅远端常驻 daemon 的连接状态变化，返回 disposer。
+   * 可选：没有 daemon 传输能力的平台（Web）不实现，UI 用可选链探测。
+   */
+  onRemoteDaemonStatusChanged?(
+    handler: (event: RemoteDaemonStatusChangedEvent) => void,
+  ): () => void;
 
   /** 检查目录是否已在其他窗口打开；如果是则激活该窗口并切到对应 tab */
   activateOrSetWorkspace(path: string): Promise<{ activated: boolean }>;
@@ -972,9 +1043,6 @@ export interface IPlatformService {
   /** 注册 main 进程要求聚焦某个 workspace tab 的回调，返回 disposer */
   onFocusTab(handler: (path: string) => void): () => void;
 
-  /** 注册 main 进程触发新建 tab 的回调，返回 disposer */
-  onNewTab(handler: () => void): () => void;
-
   /** 注册 main 进程请求关闭当前上下文的回调，返回 disposer */
   onCloseActiveContextRequest?(handler: () => void): () => void;
 
@@ -999,6 +1067,10 @@ export interface IPlatformService {
   resetEmbeddedBrowserSitePermission?(
     request: EmbeddedBrowserSitePermissionResetRequest,
   ): Promise<EmbeddedBrowserSitePermissionsSnapshot>;
+  /** guest 内发生下载（will-download）时通知 renderer；用于区分「下载」与「导航失败」，返回 disposer */
+  onBrowserViewDownloadStarted?(
+    handler: (payload: { webContentsId: number; urls: string[] }) => void,
+  ): () => void;
   /** 注册 agent 首次 browser 命令建好受控 view 的回调（自动开 browser-use tab），返回 disposer */
   onBrowserViewReady?(
     handler: (payload: {
@@ -1215,6 +1287,15 @@ export interface IPlatformService {
 
   /** 获取系统中已安装的编辑器/终端列表（含图标） */
   getInstalledEditors(): Promise<EditorInfo[]>;
+
+  /** 枚举本机文件关联应用；平台不支持或系统失败时返回空数组（不抛错）。 */
+  getFileApplications?(target: FileApplicationTarget): Promise<FileApplicationInfo[]>;
+
+  /** 用指定系统关联应用打开本机文件。 */
+  openFileWithApplication?(
+    applicationId: string,
+    target: FileApplicationTarget,
+  ): Promise<{ success: boolean; error?: string }>;
 
   /** 用指定编辑器打开路径 */
   openInEditor(

@@ -81,7 +81,7 @@ import {
   moveSavedWorkflowOp,
   updateSavedWorkflowMetaOp,
 } from "./saved-workflows.js";
-import { listMcpServers } from "./mcp.js";
+import { listMcpServers, setWorkspaceMcpTrust } from "./mcp.js";
 import { updateInteractionPreferences } from "./interaction-preferences.js";
 import { updateAccountProviderConfig } from "./account-provider-config.js";
 import { updateModelIoPreferences } from "./model-io-preferences.js";
@@ -507,6 +507,9 @@ export class ZCodeProtocolAgentServer {
         this.requireV4Gateway().unsubscribe(request.params);
         return {};
       }
+      // ── sessions-index 校准（只读；能力缺席由 gateway 报 unavailable）──
+      case V4_METHODS.sessionsIndexReconcile:
+        return await this.requireV4Gateway().reconcileSessions(request.params);
       // ── 行分页 query（独立分支，便于与帧分派改动合并）──
       case V4_METHODS.conversationRowsRange:
         return await this.requireV4Gateway().rowsRange(request.params);
@@ -623,6 +626,9 @@ export class ZCodeProtocolAgentServer {
         }
         return grantResult;
       }
+      case zcodeProtocolMethods.workspaceMcpTrust:
+        // 与 Hook 信任同一条路径：落盘成功后按 workspace 通知活跃会话重算准入、重发提示条。
+        return await setWorkspaceMcpTrust(this.context, request.params);
       case zcodeProtocolMethods.providerUpdateAccountConfig:
         return await updateAccountProviderConfig(this.context, request.params);
       case zcodeProtocolMethods.workspaceUpdateInteractionPreferences:

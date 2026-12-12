@@ -107,6 +107,9 @@ export * from "./markdown-artifact-images.js";
 export * from "./serviceAuthority.js";
 export * from "./server-remote.js";
 export * from "./workspace-registry.js";
+// 工作区附加目录（X16）：设置页写入、v4 createSession 下发的唯一来源。
+export * from "./workspaceAdditionalDirectories.js";
+export * from "./workspaceProjectView.js";
 
 export interface ICredentialStore {
   get(key: string): Promise<string | null>;
@@ -141,6 +144,9 @@ export {
   type DesktopZoomState,
   type WindowControlsOverlayMetrics,
   type WindowControlsOverlayReadyPayload,
+  // 「打开方式」：系统关联应用的类型只走公开入口（preload / client / desktop main 都从这里取）。
+  type FileApplicationInfo,
+  type FileApplicationTarget,
 } from "./platform.js";
 // 遥测已全部移除（P1）：以下模块与其全部导出已删除 ——
 //   telemetry.ts（埋点载荷/脱敏上下文）、telemetryRedaction.ts（上报文本脱敏）、
@@ -203,6 +209,9 @@ export type {
   PostUpdateReleaseNotesPayload,
   RemoteConnectionRuntimeLog,
   RemoteSessionClosedEvent,
+  RemoteDaemonIdentity,
+  RemoteDaemonReconnectState,
+  RemoteDaemonStatusChangedEvent,
   RemoteServiceSession,
   WebServiceConnectionInfoPayload,
   WebServiceStatusErrorCode,
@@ -323,4 +332,5 @@ export * from "./request-security-edition/verification-policy.js";
 export * from "./conversationSelection.js";
 export * from "./subagent-runtime-config.js";
 export * from "./subagent-profile.js";
+export * from "./toolSearch.js";
 export { redactFeedbackText } from "./feedbackPrivacy.js";

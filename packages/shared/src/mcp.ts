@@ -5,7 +5,7 @@
 
 import { normalizeMcpDisabledTools } from "./mcpDisabledTools.js";
 import type { SettingsDirectoryLocation } from "./settings-source.js";
-import type { McpServerFailureKind } from "./zcode-protocol/index.js";
+import type { McpServerFailureKind, WorkspaceMcpTrustReview } from "./zcode-protocol/index.js";
 
 // CUA official plugin 身份常量（port 自 feat；UI 设置面板 + bootstrap 复用以避免字面量漂移）。
 export const ZCODE_CUA_OFFICIAL_PLUGIN_ID = "computer-use@zcode-plugins-official";
@@ -48,7 +48,14 @@ export interface McpServerConfig {
   [key: string]: any;
 }
 
-export type McpServerStatus = "connected" | "disconnected" | "error" | "connecting" | "unknown";
+export type McpServerStatus =
+  | "connected"
+  | "disconnected"
+  | "error"
+  | "connecting"
+  | "unknown"
+  // 工作区 MCP 声明还没被用户信任：CLI 侧不加载、也不 connect（见 workspaceMcpTrust 协议）。
+  | "untrusted";
 
 export interface CliMcpConfig {
   mcpServers: Record<string, McpServerConfig>;
@@ -123,6 +130,12 @@ export interface ZCodeMcpServer {
   failureKind?: McpServerFailureKind;
   serverRequestId?: string;
   toolCount?: number;
+  /**
+   * 工作区声明（.zcode/mcp.json 等）的信任评审快照：声明摘要、来源路径、展示名、
+   * 是否已信任、声明里是否启用、传输方式。未信任时 status 为 "untrusted"，
+   * 设置页据此显示待审核项并提供授权入口。
+   */
+  workspaceTrust?: WorkspaceMcpTrustReview;
   authorization?: {
     type: "oauth_authorization_code";
     authorizationUrl: string;
@@ -164,12 +177,22 @@ export interface McpTestResult {
   response_time?: number;
 }
 
-export type ZCodeAgentMcpServer =
+export type ZCodeAgentMcpServer = {
+  /**
+   * 声明归属：用户级还是工作区。缺省 = Host 没说明（协议按「未信任的工作区声明」处理），
+   * 因此各下发路径都必须显式给出自己读到该 server 的 scope。
+   */
+  scope?: "user" | "workspace";
+} & (
   | {
       name: string;
       command: string;
       args: string[];
       env: Array<{ name: string; value: string }>;
+      /** stdio 子进程的工作目录；相对路径按会话工作目录解析。 */
+      cwd?: string;
+      /** 工具搜索开启时仍常驻加载该 server 的工具（上游 3.16.2 X17）。 */
+      alwaysLoad?: boolean;
       isolation?: "session" | "workspace";
       protocolVersion?: "legacy" | "auto" | "2026-07-28";
       /** 该 server 内按工具名关闭的工具（见 docs/development/tool-policy.md）。 */
@@ -180,6 +203,8 @@ export type ZCodeAgentMcpServer =
       name: string;
       type: "http" | "sse";
       url: string;
+      /** 工具搜索开启时仍常驻加载该 server 的工具（上游 3.16.2 X17）。 */
+      alwaysLoad?: boolean;
       isolation?: "session" | "workspace";
       protocolVersion?: "legacy" | "auto" | "2026-07-28";
       /** 该 server 内按工具名关闭的工具（见 docs/development/tool-policy.md）。 */
@@ -187,7 +212,8 @@ export type ZCodeAgentMcpServer =
       headers: Array<{ name: string; value: string }>;
       oauth?: McpOAuthConfig;
       timeoutMs?: number;
-    };
+    }
+);
 
 export interface McpClientCredentialsOAuthConfig {
   type: "client_credentials";
@@ -261,10 +287,57 @@ export function isZCodeCuaMcpCommand(command: string): boolean {
 export function isZCodeCuaMcpPackageArg(value: string): boolean {
   return matchesZCodeCuaSpec(value) || matchesZCodeCuaSpec(zcodeCuaArgLeaf(value));
 }
+/**
+ * Windows 上 MCP 常写成 `cmd /c npx ...`，而 agent 又以 shell: true 启动子进程，
+ * 会被双重包裹成 `cmd.exe /c cmd /c npx ...` 导致连接失败。
+ * 审核摘要与 Host DTO 必须共用同一份归一化，否则批准 `cmd /c` 之后执行 `npx` 会被误拒绝。
+ */
+export function normalizeMcpStdioCommand(
+  command: string,
+  args: string[] = [],
+): { command: string; args: string[] } {
+  // 自动检测平台：Node.js 用 process.platform，浏览器用 navigator.platform
+  const isWin32 =
+    (typeof process !== "undefined" && process.platform === "win32") ||
+    (typeof navigator !== "undefined" && /win/i.test(navigator.platform));
+  const lowerCmd = command.toLowerCase();
+  // noUncheckedIndexedAccess 下 args[1] 即使经过 length 判断也仍是 string | undefined，
+  // 先显式取值并判空，既满足类型收窄，也避免把空命令传给 ZCode Agent。
+  const unwrappedCommand = args[1];
+  if (
+    isWin32 &&
+    (lowerCmd === "cmd" || lowerCmd === "cmd.exe") &&
+    args[0] === "/c" &&
+    unwrappedCommand
+  ) {
+    return { command: unwrappedCommand, args: args.slice(2) };
+  }
+  return { command, args };
+}
 
+/**
+ * 设置页对一个工作区 MCP 声明做信任决定。
+ * `declarationDigest` 必须与待审核快照（`ZCodeMcpServer.workspaceTrust.declarationDigest`）一致：
+ * 声明在审核与授权之间被改过时，Agent 侧以 `workspace_mcp_declaration_changed` 拒绝，
+ * 不能拿旧摘要放行新声明。
+ */
+export interface WorkspaceMcpTrustDecision {
+  workspacePath: string;
+  workspaceIdentity?: string;
+  serverName: string;
+  declarationDigest: string;
+  trusted: boolean;
+}
+
+/**
+ * 配置 → 下发 DTO。`scope` 是调用方读到这个配置的归属（用户级 / 工作区声明）：
+ * 协议用它区分「用户自建」与「工作区声明」，缺省会被当成后者并按未信任处理，
+ * 所以每条下发路径都要显式传。`config.cwd` 是 stdio 的工作目录，原样透传。
+ */
 export function convertToZCodeAgentMcpServer(
   name: string,
   config: McpServerConfig,
+  scope?: "user" | "workspace",
 ): ZCodeAgentMcpServer | null {
   let inferredType = config.type;
   if (!inferredType) {
@@ -277,32 +350,21 @@ export function convertToZCodeAgentMcpServer(
     // Windows 上 agent 通常用 shell: true 启动子进程，
     // "cmd /c npx ..." 会被双重包裹成 "cmd.exe /c cmd /c npx ..." 导致连接失败。
     // 这里把 cmd /c 包衣拆掉，直接使用内部命令。
-    let command = config.command;
-    let args = config.args || [];
-    // 自动检测平台：Node.js 用 process.platform，浏览器用 navigator.platform
-    const isWin32 =
-      (typeof process !== "undefined" && process.platform === "win32") ||
-      (typeof navigator !== "undefined" && /win/i.test(navigator.platform));
-    if (isWin32) {
-      const lowerCmd = command.toLowerCase();
-      const unwrappedCommand = args[1];
-      if ((lowerCmd === "cmd" || lowerCmd === "cmd.exe") && args[0] === "/c" && unwrappedCommand) {
-        // noUncheckedIndexedAccess 下 args[1] 即使经过 length 判断也仍是 string | undefined。
-        // 先显式取值并判空，既满足类型收窄，也避免把空命令传给 ZCode Agent。
-        command = unwrappedCommand;
-        args = args.slice(2);
-      }
-    }
+    const { command, args } = normalizeMcpStdioCommand(config.command, config.args);
     return {
       name,
+      ...(scope ? { scope } : {}),
       command,
       args,
+      ...(typeof config.cwd === "string" ? { cwd: config.cwd } : {}),
       env: config.env
         ? Object.entries(config.env).map(([key, value]) => ({
             name: key,
             value,
           }))
         : [],
+      // 修复原因：DTO 逐字段重建曾丢失 alwaysLoad；仅透传布尔值，保留显式 false。
+      ...(typeof config.alwaysLoad === "boolean" ? { alwaysLoad: config.alwaysLoad } : {}),
       // MCP 设置页会把 timeoutMs 写入 config；session/create 走协议 DTO 时
       // 只能透传正整数，否则 strict protocol schema 会把存量非法配置从“忽略”变成“创建失败”。
       ...(isValidMcpTimeoutMs(config.timeoutMs) ? { timeoutMs: config.timeoutMs } : {}),
@@ -317,6 +379,7 @@ export function convertToZCodeAgentMcpServer(
     const headers = getMcpServerRequestHeaders(config);
     return {
       name,
+      ...(scope ? { scope } : {}),
       type: normalizedType,
       url: config.url,
       headers: headers
@@ -326,6 +389,8 @@ export function convertToZCodeAgentMcpServer(
           }))
         : [],
       ...(isValidMcpOAuthConfig(config.oauth) ? { oauth: config.oauth } : {}),
+      // HTTP/SSE 与 stdio 使用相同规则，避免配置在进入 Agent 前丢失。
+      ...(typeof config.alwaysLoad === "boolean" ? { alwaysLoad: config.alwaysLoad } : {}),
       // HTTP/SSE MCP 与 stdio 一样需要保留超时配置，避免 UI 保存后真实 session 丢字段。
       ...(isValidMcpTimeoutMs(config.timeoutMs) ? { timeoutMs: config.timeoutMs } : {}),
       ...(isMcpIsolation(config.isolation) ? { isolation: config.isolation } : {}),

@@ -36,6 +36,7 @@ import {
   type TargetCompletionVerificationPayload,
   type TraceId,
   type TurnBackgroundAttribution,
+  type ToolSearchMode,
   type TurnId,
   type UsageStorePort,
   type WorkspaceId,
@@ -143,11 +144,15 @@ type ZCodeSessionRecordParams = (
 ) & { taskType?: SessionTaskType };
 
 interface SessionStartupPreferences {
+  /** X16：Host 在 runtime-materialization 时机解析的附加目录；缺席 = 无附加目录。 */
+  additionalDirectories?: readonly string[];
   memoryEnabled: boolean;
   modelContextBudgetStrategy: ZCodeModelContextBudgetStrategy;
   nativeSearchEnhancementsEnabled: boolean;
   /** 工具与权限页的危险命令策略。缺席即严格（core 侧解释）。 */
   dangerousCommandPolicy?: DangerousCommandPolicy;
+  /** F14：Host 侧工具搜索模式；缺席 = off（与引入前行为一致）。 */
+  toolSearchMode?: ToolSearchMode;
   resolveInitialBashShellSelection: () => Promise<ExecutionShellSelection | undefined>;
 }
 
@@ -3009,8 +3014,9 @@ export async function getTaskTokenUsage(
  * - SessionResumed：打开/恢复会话是读取，不是活动。冷恢复路径刚把
  *   record.updatedAt 回填成 store 的真实时间（见 resumeSession op 内说明），
  *   若再被 resume 事件冲成 Date.now()，点开/刷新任务就会被顶到列表最前并整列重排。
- * - WorkspaceHookAdmissionUpdated：冷恢复重新评估工作区 hook 准入状态，不代表用户活动；
- *   若漏掉黑名单，SessionResumed 后的准入状态事件会把历史任务显示为“刚刚”。
+ * - WorkspaceHookAdmissionUpdated / WorkspaceMcpAdmissionUpdated：冷恢复重新评估工作区准入状态
+ *   （hook / MCP），不代表用户活动；若漏掉黑名单，SessionResumed 后的准入状态事件会把历史任务
+ *   显示为“刚刚”。
  * - HookRun*：hook lifecycle 是 turn/session 的内部执行细节；正常 turn 已有消息、工具等
  *   活动事件负责更新时间，冷恢复的 SessionStart hook 不能单独制造一次用户活动。
  */
@@ -3021,6 +3027,7 @@ function isNonActivitySessionEvent(event: SessionEvent): boolean {
     event.type === SessionEventType.SessionTitleUpdated ||
     event.type === SessionEventType.SessionResumed ||
     event.type === SessionEventType.WorkspaceHookAdmissionUpdated ||
+    event.type === SessionEventType.WorkspaceMcpAdmissionUpdated ||
     event.type === SessionEventType.HookRunStarted ||
     event.type === SessionEventType.HookRunProgress ||
     event.type === SessionEventType.HookRunCompleted ||
@@ -3304,6 +3311,7 @@ async function resolveSessionStartupPreferences(
       // 子会话继承父会话冻结的策略，而不是重新去问 Host：
       // 否则「新建会话后生效」会在子代理上变成"立即生效"，用户看到的语义就不一致了。
       dangerousCommandPolicy: source.parent.dangerousCommandPolicy,
+      ...(source.parent.toolSearchMode ? { toolSearchMode: source.parent.toolSearchMode } : {}),
       resolveInitialBashShellSelection: async () => inheritedShellSelection,
     };
   }
@@ -3322,10 +3330,14 @@ async function resolveSessionStartupPreferences(
     runtimePreferences.askUserQuestionAutoResolutionEnabled,
   );
   return {
+    // X16：与 nativeSearchEnhancementsEnabled / dangerousCommandPolicy 同一条链路、同一时机冻结
+    // ——只在创建/恢复时读一次，已运行会话不重新读。create/resume 参数显式携带时优先于它。
+    additionalDirectories: runtimePreferences.additionalDirectories,
     memoryEnabled: runtimePreferences.memoryEnabled,
     modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
     nativeSearchEnhancementsEnabled: runtimePreferences.nativeSearchEnhancementsEnabled,
     dangerousCommandPolicy: runtimePreferences.dangerousCommandPolicy,
+    ...(runtimePreferences.toolSearchMode ? { toolSearchMode: runtimePreferences.toolSearchMode } : {}),
     resolveInitialBashShellSelection: async () => {
       const executionPreferences = await requestSessionRuntimePreferences(
         context,
@@ -3397,6 +3409,9 @@ async function createRecord(
     env: context.deps.env,
     eventStore,
     resume,
+    // X16：本次 create/resume 参数优先；缺席时用 Host 经 runtime preferences 下发的结论。
+    // 两者都没有 = 无附加目录（不回落 workspace，也不伪造空数组以外的语义）。
+    additionalDirectories: params.additionalDirectories ?? startupPreferences.additionalDirectories,
     runtimeConfig: {
       mode: "mode" in params ? params.mode : undefined,
       modelSelection: "model" in params ? toRuntimeModelSelection(initialModel) : undefined,
@@ -3415,6 +3430,10 @@ async function createRecord(
       toolAllowlist: "toolAllowlist" in params ? params.toolAllowlist : undefined,
       toolDisallowlist: "toolDenylist" in params ? params.toolDenylist : undefined,
       nativeSearchEnhancementsEnabled: startupPreferences.nativeSearchEnhancementsEnabled,
+      // F14：工具搜索只有创建/恢复期生效；CLI 直连（--toolsearch-mode）不走这里。
+      ...(startupPreferences.toolSearchMode
+        ? { toolSearch: { mode: startupPreferences.toolSearchMode } }
+        : {}),
       modelContextBudgetStrategy: startupPreferences.modelContextBudgetStrategy,
       // 危险命令策略是 session 级冻结的授权面：只在创建/恢复边界写入 runtimeConfig。
       ...(startupPreferences.dangerousCommandPolicy
@@ -3484,6 +3503,9 @@ async function createRecord(
     // 记在 record 上供子会话 inherit（见 resolveSessionStartupPreferences 的 inherit 分支）。
     ...(startupPreferences.dangerousCommandPolicy
       ? { dangerousCommandPolicy: startupPreferences.dangerousCommandPolicy }
+      : {}),
+    ...(startupPreferences.toolSearchMode
+      ? { toolSearchMode: startupPreferences.toolSearchMode }
       : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     persistence: "persistence" in params ? (params.persistence ?? "immediate") : "immediate",

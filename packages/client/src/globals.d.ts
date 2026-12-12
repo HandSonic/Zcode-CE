@@ -20,6 +20,7 @@ import type {
   BrowserViewRestoredTabShell,
   BrowserViewRestoreTabsRequest,
   BrowserViewportSize,
+  RemoteDaemonStatusChangedEvent,
   ChromeBrowserDataImportResult,
   DockerContainerInfo,
   EmbeddedBrowserOpenUrlRequest,
@@ -50,6 +51,8 @@ import type {
   UpdateCheckResultPayload,
   UpdateStatePayload,
   OpenInEditorOptions,
+  FileApplicationInfo,
+  FileApplicationTarget,
   // window.zcode 镜像补齐：renderer 实际消费、此前漏声明的平台能力类型（类型全部取自 shared 协议）。
   BindRemoteWorkspaceSessionContextRequest,
   CreateTempTextAttachmentRequest,
@@ -111,6 +114,8 @@ declare global {
       log(level: "info" | "warn" | "error", args: unknown[]): void;
       /** 打开系统目录选择框，返回选中路径或 null */
       selectDirectory(): Promise<string | null>;
+      /** 打开系统目录选择框（多选），返回选中的目录路径；取消时返回空数组 */
+      selectDirectories?(): Promise<string[]>;
       /** 打开系统文件选择框，返回选中文件路径或 null */
       selectFile(): Promise<string | null>;
       /** 打开系统多文件选择框，返回选中文件路径；取消时返回空数组 */
@@ -158,6 +163,10 @@ declare global {
       onRemoteConnectionLog(handler: (entry: RemoteConnectionRuntimeLog) => void): () => void;
       /** 订阅远程 workspace session 关闭事件，返回 disposer */
       onRemoteSessionClosed(handler: (event: RemoteSessionClosedEvent) => void): () => void;
+      /** 订阅远端 daemon 连接状态变化，返回 disposer（与 IPlatformService 同名方法一致） */
+      onRemoteDaemonStatusChanged(
+        handler: (event: RemoteDaemonStatusChangedEvent) => void,
+      ): () => void;
       /** 检查目录是否已在其他窗口打开 */
       activateOrSetWorkspace?(path: string): Promise<{ activated: boolean }>;
       /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程 */
@@ -171,10 +180,12 @@ declare global {
       setShortcutRecordingActive?(active: boolean): void;
       /** 注册 main 进程要求聚焦指定 workspace tab 的回调，返回 disposer */
       onFocusTab(handler: (path: string) => void): () => void;
-      /** 注册 main 进程触发新建 tab 的回调，返回 disposer */
-      onNewTab(handler: () => void): () => void;
       /** 注册内置浏览器 webview 请求打开新页面的回调，返回 disposer */
       onOpenBrowserUrl?(handler: (request: EmbeddedBrowserOpenUrlRequest) => void): () => void;
+      /** guest 内发生下载（will-download）时通知 renderer；用于区分「下载」与「导航失败」，返回 disposer */
+      onBrowserViewDownloadStarted?(
+        handler: (payload: { webContentsId: number; urls: string[] }) => void,
+      ): () => void;
       onBrowserViewReady?(
         handler: (payload: {
           workspaceKey: string;
@@ -378,6 +389,13 @@ declare global {
       getApplicationIcon?(
         request: string | ApplicationIconRequest,
       ): Promise<ApplicationIconInfo | null>;
+      /** 枚举本机文件关联应用（「打开方式」）；平台不支持时返回空数组 */
+      getFileApplications?(target: FileApplicationTarget): Promise<FileApplicationInfo[]>;
+      /** 用指定系统关联应用打开本机文件 */
+      openFileWithApplication?(
+        applicationId: string,
+        target: FileApplicationTarget,
+      ): Promise<{ success: boolean; error?: string }>;
       /** 用指定编辑器打开路径 */
       openInEditor(
         editorId: string,

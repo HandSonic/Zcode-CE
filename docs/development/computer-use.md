@@ -105,8 +105,7 @@ X11 会话下窗口枚举与输入注入走 XTEST/XSendEvent，不需要 Wayland
 
 ### Windows
 
-使用 `win32-*-msvc` 预编译产物。当前 SDK 静态导入 `CreateSyntheticPointerDevice` 等接口，要求 Windows 10 1809 或更高版本。
-旧 Windows 由桌面设置和会话宿主共同判断系统版本，提示不支持，保留用户既有的插件启用偏好。
+使用 `win32-*-msvc` 预编译产物。
 
 ## 打包
 
