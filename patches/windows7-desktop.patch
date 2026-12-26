@@ -50,7 +50,7 @@ index 3cbfac7..1c8c62c 100644
      "fmt:check": "oxfmt --check",
      "knip": "knip",
 diff --git a/packages/desktop/electron-builder.config.js b/packages/desktop/electron-builder.config.js
-index 76a2fbd..9ac0eaf 100644
+index 76a2fbd..ef1772e 100644
 --- a/packages/desktop/electron-builder.config.js
 +++ b/packages/desktop/electron-builder.config.js
 @@ -16,6 +16,13 @@ import {
@@ -107,14 +107,14 @@ index 76a2fbd..9ac0eaf 100644
  }
  
  function runAsarCommand(args) {
-@@ -500,6 +507,7 @@ export default {
+@@ -498,6 +505,7 @@ export default {
+   // Linux deb 打包（fpm）会校验 package metadata 中的 homepage、author.email、maintainer。
+   // CI 环境下若这些字段缺失会在产物阶段直接失败。这里统一在构建配置补齐，避免依赖外部注入。
    extraMetadata: {
++    zcodeWindows7: windows7Build,
      version: buildMetadata.appVersion,
      zcodeProductFlavor: desktopProductIdentity.flavor,
-+    zcodeWindows7: windows7Build,
      homepage: "https://zcode.z.ai",
-     author: {
-       name: "ZCode",
 @@ -520,6 +528,7 @@ export default {
      // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
      mirror: resolveElectronDownloadMirror(),
@@ -358,17 +358,17 @@ index dcd067a..c1a45e6 100644
  
 diff --git a/packages/desktop/scripts/windows7-runtime.mjs b/packages/desktop/scripts/windows7-runtime.mjs
 new file mode 100644
-index 0000000..2335346
+index 0000000..a43b631
 --- /dev/null
 +++ b/packages/desktop/scripts/windows7-runtime.mjs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,123 @@
 +import { createHash } from "node:crypto";
 +import { createReadStream, createWriteStream, existsSync } from "node:fs";
 +import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 +import { dirname, resolve } from "node:path";
 +import { Readable } from "node:stream";
 +import { pipeline } from "node:stream/promises";
-+import { extractPrebuiltArchive } from "../../../scripts/prebuilt-binary-extract.mjs";
++import unzipper from "unzipper";
 +
 +// 固定发行资产和摘要，禁止把官方 Electron 或上游更新的归档误当成 Win7 运行时。
 +export const WINDOWS7_RUNTIME = Object.freeze({
@@ -465,7 +465,9 @@ index 0000000..2335346
 +    prepareCachedAsset(ripgrepArchive, resolve(cacheDirectory, `${ripgrepFile}.zip`)),
 +    prepareCachedAsset(pcre2License, resolve(cacheDirectory, "PCRE2-10.42-LICENCE")),
 +  ]);
-+  extractPrebuiltArchive({ archivePath, archiveExt: "zip", extractDir: extractDirectory });
++  // 4.2 已移除旧解压脚本，使用上游的 ZIP 依赖解压已核验的固定归档。
++  const archive = await unzipper.Open.file(archivePath);
++  await archive.extract({ path: extractDirectory });
 +  const directory = resolve(extractDirectory, ripgrepFile);
 +  await verifySha256(resolve(directory, "rg.exe"), ripgrepBinarySha256, "Win7 ripgrep");
 +  await copyFile(licensePath, resolve(directory, "PCRE2-LICENCE"));
@@ -1500,33 +1502,6 @@ index 0000000..f32baa2
 +}
 +
 +if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
-diff --git a/scripts/prebuilt-binary-extract.mjs b/scripts/prebuilt-binary-extract.mjs
-index 2e5e350..2aa5f87 100644
---- a/scripts/prebuilt-binary-extract.mjs
-+++ b/scripts/prebuilt-binary-extract.mjs
-@@ -39,13 +39,21 @@ export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cw
-   mkdirSync(extractDir, { recursive: true });
-   if (archiveExt === "zip") {
-     if (process.platform === "win32") {
-+      const archive = archivePath.replaceAll("'", "''");
-+      const destination = extractDir.replaceAll("'", "''");
-+      // pwsh 的 PSModulePath 可能让 Windows PowerShell 加载不兼容的 Archive 模块。
-+      const command = [
-+        "$ErrorActionPreference = 'Stop'",
-+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
-+        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archive}', '${destination}')`,
-+      ].join("; ");
-       runCommand("powershell.exe", [
-         "-NoProfile",
-         "-NonInteractive",
-         "-ExecutionPolicy",
-         "Bypass",
-         "-Command",
--        `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
-+        command,
-       ]);
-       return;
-     }
 diff --git a/scripts/run-win7-smoke.mjs b/scripts/run-win7-smoke.mjs
 new file mode 100644
 index 0000000..442c701

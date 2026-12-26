@@ -195,11 +195,15 @@ function assertDraftRelease(release, manifest, { allowPreviousCandidate = false 
 }
 
 function draftDetails(manifest) {
+  // 4.x 首次读取会把旧凭据迁移为 v2，覆盖安装成功不代表凭据可以降级。
+  const migrationNote = manifest.packageVersion.startsWith("4.")
+    ? "升级前请退出应用，备份完整的 `.zcode` 和自定义数据目录。4.x 读取旧凭据时会迁移到 v2，3.x 无法解密迁移后的凭据。回退时请恢复升级前的副本。\n\n"
+    : "";
   return {
     tag_name: manifest.outputTag,
     target_commitish: manifest.candidateCommit,
     name: `${manifest.outputTag} — Windows 7 experimental`,
-    body: `${sourceMarker(manifest)}\n\n基于 [${UPSTREAM_REPOSITORY} ${manifest.upstreamTag}](${manifest.upstreamUrl}) 的 Windows 7 实验构建。\n\n- 上游提交：${manifest.upstreamCommit}\n- Win7 补丁 SHA-256：${manifest.patchSha256}\n- 控制提交：${manifest.controllerCommit}\n- 已验证候选：${manifest.candidateCommit}\n- 检查与构建：[workflow run](${manifest.runUrl})\n\nLinux 检查、Windows 全新安装、桌面启动、SQLite、WinPTY 和搜索工具检查已通过。${manifest.upgradeFrom ? ` 已从 ${manifest.upgradeFrom.tag} 覆盖升级验证。` : ""} 电脑控制驱动需 Windows 10 1809 或更高版本。现代 Windows smoke 不代替 Win7 真机验收；固定社区 Electron 版本和摘要不自动升级。本版本保持 prerelease，不接管常规桌面 latest 或自动更新源。`,
+    body: `${sourceMarker(manifest)}\n\n基于 [${UPSTREAM_REPOSITORY} ${manifest.upstreamTag}](${manifest.upstreamUrl}) 的 Windows 7 实验构建。\n\n${migrationNote}- 上游提交：${manifest.upstreamCommit}\n- Win7 补丁 SHA-256：${manifest.patchSha256}\n- 控制提交：${manifest.controllerCommit}\n- 已验证候选：${manifest.candidateCommit}\n- 检查与构建：[workflow run](${manifest.runUrl})\n\nLinux 检查、Windows 全新安装、桌面启动、SQLite、WinPTY 和搜索工具检查已通过。${manifest.upgradeFrom ? ` 已从 ${manifest.upgradeFrom.tag} 覆盖升级验证。` : ""} 电脑控制驱动需 Windows 10 1809 或更高版本。现代 Windows smoke 不代替 Win7 真机验收；固定社区 Electron 版本和摘要不自动升级。本版本保持 prerelease，不接管常规桌面 latest 或自动更新源。`,
     draft: true,
     prerelease: true,
     make_latest: "false",
