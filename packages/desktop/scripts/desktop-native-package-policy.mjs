@@ -1,3 +1,13 @@
+import { join, resolve } from "node:path";
+import { resolveDesktopProductIdentity } from "./desktop-product-identity.mjs";
+import keyring from "@napi-rs/keyring/package.json" with { type: "json" };
+import {
+  KEYRING_PACKAGE_NAME,
+  keyringNativeFileName,
+  keyringPlatformPackageName,
+  resolveKeyringVariantSuffix,
+} from "./keyring-package-assets.mjs";
+
 const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
   "darwin-arm64",
   "darwin-x64",
@@ -6,6 +16,26 @@ const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
   "win32-arm64",
   "win32-x64",
 ];
+
+/** 打包静态检查与启动冒烟必须指向同一份产物。macOS 主程序是小型启动器，不能靠体积猜。 */
+export function resolvePackagedDesktopPaths(os, arch, env = process.env) {
+  const distRoot = resolve(import.meta.dirname, "..", env.ZCODE_DESKTOP_DIST_DIR || "dist");
+  const { productName, linuxExecutableName, flavor } = resolveDesktopProductIdentity(env);
+  const platform = os === "mac" ? "darwin" : os === "win" ? "win32" : os;
+  const targetPlatformKey = `${platform}-${arch}`;
+  assertSupportedTargetPlatformKey(targetPlatformKey);
+
+  const suffix = arch === "arm64" ? "-arm64" : "";
+  const mac = platform === "darwin";
+  const appDir = mac
+    ? join(distRoot, `mac${suffix}`, `${productName}.app`)
+    : join(distRoot, `${platform === "win32" ? "win" : "linux"}${suffix}-unpacked`);
+  const resourcesDir = mac ? join(appDir, "Contents", "Resources") : join(appDir, "resources");
+  const executable = mac
+    ? join(appDir, "Contents", "MacOS", productName)
+    : join(appDir, platform === "win32" ? `${productName}.exe` : linuxExecutableName);
+  return { distRoot, appDir, resourcesDir, executable, flavor, targetPlatformKey };
+}
 
 function assertSupportedTargetPlatformKey(targetPlatformKey) {
   if (!SUPPORTED_DESKTOP_PLATFORM_KEYS.includes(targetPlatformKey)) {
@@ -17,10 +47,10 @@ export function createDesktopNativePackagePrunePatterns(targetPlatformKey) {
   assertSupportedTargetPlatformKey(targetPlatformKey);
 
   return [
-    // PDF 预览已经由 Vite 打进 renderer，pdfjs-dist 的 Canvas optional dependency
-    // 只服务 Node 渲染；pnpm 跨平台安装的 8 套 Canvas native 不应带进桌面安装包。
-    "!node_modules/@napi-rs/canvas/**",
-    "!node_modules/@napi-rs/canvas-*/**",
+    // 构建机还可能装有 musl 等非桌面变体；裁剪与补齐依赖必须使用同一判定。
+    ...Object.keys(keyring.optionalDependencies)
+      .filter((name) => isRuntimeModuleOutsideTargetPlatform(name, targetPlatformKey))
+      .map((name) => `!node_modules/${name}/**`),
     // Linux prebuild 会在 beforePack 复制进 node-pty；源平台包本身不属于桌面运行时。
     "!node_modules/@lydell/node-pty-*/**",
     // 桌面运行时统一使用目标 prebuild，禁止把安装机现场编译物或 ABI bin 缓存带进跨平台包。
@@ -59,9 +89,30 @@ function isNativeRuntimeFile(path, targetPlatformKey) {
 export function findDesktopNativePackageViolations(entries, targetPlatformKey) {
   assertSupportedTargetPlatformKey(targetPlatformKey);
   const violations = [];
+  const keyringVariantSuffix = resolveKeyringVariantSuffix(targetPlatformKey);
+  const keyringVariantName = keyringPlatformPackageName(targetPlatformKey);
+  const keyringMainRoot = `/node_modules/${KEYRING_PACKAGE_NAME}`;
+  const nativeName = keyringNativeFileName(targetPlatformKey);
+  let hasKeyringMain = false;
+  let hasVariant = false;
+  let hasNative = false;
 
   for (const entry of entries) {
     const { packState, path } = entry;
+
+    if (path === keyringMainRoot || path.startsWith(`${keyringMainRoot}/`)) {
+      hasKeyringMain = true;
+    } else if (path.startsWith(`${keyringMainRoot}-`)) {
+      const variant = path.slice(keyringMainRoot.length + 1).split("/", 1)[0];
+      if (variant !== keyringVariantSuffix) {
+        violations.push(
+          `不应打包非目标平台的 keyring 原生变体（目标 ${keyringVariantSuffix}）: ${path}`,
+        );
+        continue;
+      }
+      hasVariant = true;
+      hasNative ||= path.endsWith(`/${nativeName}`);
+    }
 
     if (
       path === "/node_modules/@napi-rs/canvas" ||
@@ -96,5 +147,23 @@ export function findDesktopNativePackageViolations(entries, targetPlatformKey) {
     }
   }
 
+  // 缺少入口、变体或二进制时，用户机器上会回退到文件密钥。
+  if (!hasKeyringMain) {
+    violations.push(
+      `产物缺少系统凭据库原生模块 ${KEYRING_PACKAGE_NAME}（凭据 v2 将只能回退到私有文件）`,
+    );
+  } else if (!hasVariant) {
+    violations.push(`产物缺少 keyring 目标平台变体 ${keyringVariantName}`);
+  } else if (!hasNative) {
+    violations.push(`产物缺少 keyring 目标平台原生二进制 ${keyringVariantName}/${nativeName}`);
+  }
+
   return violations;
+}
+
+// 补齐运行时依赖时不能把已裁剪的非目标变体重新写回 asar。
+export function isRuntimeModuleOutsideTargetPlatform(moduleName, targetPlatformKey) {
+  const keyringVariantMatch = /^@napi-rs\/keyring-(.+)$/.exec(moduleName);
+  if (!keyringVariantMatch) return false;
+  return keyringVariantMatch[1] !== resolveKeyringVariantSuffix(targetPlatformKey);
 }

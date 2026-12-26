@@ -13,6 +13,8 @@ import { getAppConfigDir as resolveAppConfigDir } from "./paths.js";
 import {
   buildLocalMediaPreviewUrl,
   isProviderProvisioningAccountCredentialKey,
+  resolveWorkspaceAdditionalDirectories as resolveWorkspaceAdditionalDirectoriesSetting,
+  WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL,
   type ProviderProvisioningTrigger,
 } from "@zcode/shared";
 
@@ -56,6 +58,12 @@ export type {
   FsFaultRuleConfig,
   InjectedFsFaultError,
 } from "./fs/fsFaultInjection.js";
+// config.json 多写入方共用的「严格读取 + 写前重读 + 原子替换（0600）」（主进程 MCP 设置页也用）。
+export {
+  JsonObjectFileUnreadableError,
+  readJsonObjectFileForUpdate,
+  updateJsonObjectFile,
+} from "./fs/atomicFileUtils.js";
 export {
   setDataBaseDir,
   getDataBaseDir,
@@ -68,10 +76,12 @@ export {
   getFeedbackAttachmentDir,
   getFeedbackLogArchiveDir,
   getGitCheckpointIndexRootDir,
-  copyDataDirectory,
   validateDataBaseDirTarget,
-  ZCODE_WINDOWS_APP_INSTALL_DIR_ENV,
 } from "./paths.js";
+export {
+  prepareDataDirectoryMaintenance,
+  type DataDirectoryAction,
+} from "./setting/dataDirectoryMaintenance.js";
 export { createGitService } from "./git/gitService.js";
 export { GitCommitMessageGenerator } from "./git/gitCommitMessageGenerator.js";
 export { createGitCheckpointService } from "./git/gitCheckpointService.js";
@@ -81,6 +91,7 @@ export { createTerminalService } from "./terminal/terminalService.js";
 export {
   createSettingService,
   createSettingServiceWithMigrations,
+  getSettingsFile,
 } from "./setting/settingService.js";
 export { createCredentialService } from "./credential/credentialService.js";
 export { createBroadcastService } from "./broadcast/broadcastService.js";
@@ -346,6 +357,8 @@ import { createOnboardingRecordService } from "./onboarding/onboardingRecordServ
 import { createLegacyTeamOrganizationResolver } from "./model-provider/legacyTeamOrganizationResolver.js";
 import { createObservableSettingService } from "./setting/observableSettingService.js";
 import { createCredentialService } from "./credential/credentialService.js";
+import { credentialMutationTouchesAccountSurface } from "./credential/credentialMutation.js";
+import type { CredentialCipher } from "@zcode/shared/credential-security";
 import { createBroadcastService } from "./broadcast/broadcastService.js";
 import { createZCodeAgentService } from "./zcode-agent/zcodeAgentService.js";
 import type { ZCodeAgentCommandResolver } from "./zcode-agent/zcodeAgentProcessManager.js";
@@ -457,6 +470,13 @@ import {
   createWorkspaceRegistryService,
   IWorkspaceRegistryService,
 } from "./session/workspaceRegistry.js";
+import { IWorkspaceMaintenanceService } from "./workspace-maintenance/contract.js";
+import {
+  createFilesMaintenancePort,
+  createSettingsMaintenancePort,
+  createSqliteWorkspaceMaintenancePort,
+  createWorkspaceMaintenance,
+} from "./workspace-maintenance/index.js";
 import { OffPeakTaskService } from "./session/offPeakTaskService.js";
 import { OffPeakTaskRepo } from "./session/offPeakTaskRepo.js";
 import { createOffPeakServerClient } from "./session/offPeakServerClient.js";
@@ -548,7 +568,6 @@ import {
   zcodeAccountAccessSchema,
   zcodeProviderAccountAccessSchema,
   ZCODE_VERSION,
-  ZCODE_ENV,
   buildRuntimeZCodeApiUrl,
 } from "@zcode/shared";
 
@@ -1345,6 +1364,11 @@ export function createLocalServices(options: {
   // Modified by ZCode: 增量自上游 aac47556——Desktop Host 请求 Main 登记已校验的插件
   // UI HTML，换取沙箱句柄；gen-ui 服务的 prepareSandbox 经此注入。
   registerPluginSandbox?: (input: PluginSandboxRegisterInput) => Promise<PluginSandboxHandle>;
+  /**
+   * 凭据加密后端。默认是本机系统凭据库（keyring 优先、同目录 0600 私有文件兜底），
+   * 按凭据文件路径取，可承受数据根切换；只有需要外部密钥源（如经 Main 的私有桥）时才注入。
+   */
+  credentialCipher?: CredentialCipher;
   feedback?: Partial<
     Omit<CreateFeedbackServiceOptions, "apiClient" | "credentialService" | "oauthService">
   >;
@@ -1456,13 +1480,20 @@ export function createLocalServices(options: {
   let invalidatePluginUiAccounts: (() => void) | undefined;
   const provisioningOAuthKeys = new Set<string>(PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS);
   const credentialService = createCredentialService({
-    onDidMutate: ({ key }) => {
+    cipher: options?.credentialCipher,
+    onDidMutate: (event) => {
       // Modified by ZCode: 增量自上游 aac47556——账号切换时让 plugin-ui 实例绑定失效，
-      // 防止旧 OAuth 凭据的实例句柄存活到新账号会话。
-      if (key === "oauth:active_provider" || /^oauth:[^:]+:user_info$/.test(key)) {
+      // 防止旧 OAuth 凭据的实例句柄存活到新账号会话。批量提交按 keys 逐键判定，
+      // 只要集合里有一个账号面键就失效，不能因为集合化而漏判。
+      if (credentialMutationTouchesAccountSurface(event)) {
         invalidatePluginUiAccounts?.();
       }
-      if (provisioningOAuthKeys.has(key) || isProviderProvisioningAccountCredentialKey(key)) {
+      if (
+        event.keys.some(
+          (key) =>
+            provisioningOAuthKeys.has(key) || isProviderProvisioningAccountCredentialKey(key),
+        )
+      ) {
         options.onProviderProvisioningSourceChanged?.("credential");
       }
     },
@@ -1493,49 +1524,16 @@ export function createLocalServices(options: {
     resolveZCodeEndpointOrigin: resolveCurrentZCodeEndpointOrigin,
   });
   const systemService = createSystemService();
-  // onboarding 完成记录：userId 由登录态补全（apikey/未登录为 null）。
-  //
-  // hasExistingLocalTask 用 ref 延迟求值：taskIndexRepo 在下方才创建（它持有
-  // tasks-index.sqlite 的连接句柄，必须在 sqliteReposToClose 里统一登记关闭，
-  // 不能为了这里提前 new 一个未登记的句柄——Windows 上会撞 EBUSY）。
-  // 与上面 zcodeJwtLogoutHandlerRef 是同一个套路：装配期只注册闭包，运行时才解引用。
-  const hasExistingLocalTaskRef: { current: (() => Promise<boolean>) | null } = { current: null };
-  const onboardingRecordService = createOnboardingRecordService({
-    loadUserId: async () => (await oauthCredentialRepo.loadActiveUserProfile())?.id ?? null,
-    // 不传 workspacePath 即全量查询，与官方 hasExistingLocalTask 同义（「本机已有任务」）。
-    hasExistingLocalTask: async () => (await hasExistingLocalTaskRef.current?.()) ?? false,
-  });
-  let handleOAuthProviderLogout: ReturnType<typeof createOAuthProviderLogoutHandler> | null = null;
-  // 独立日志域：损坏 OAuth 会话清理后派生 provider 刷新失败的可观测入口（A2 容错）。
-  const oauthCredentialRecoveryLogger = createServiceLogger("oauth-credential-recovery");
-  const oauthCredentialRepo = new OAuthCredentialRepo(credentialService, {
-    onCorruptOAuthSessionCleared: async (providers) => {
-      // telemetry 之外的后台路径可能先读到损坏 OAuth 凭据。
-      // 这类恢复也必须等价于 logout，复用同一 handler 清理派生模型 provider key。
-      await Promise.all(
-        providers.map((provider) => handleOAuthProviderLogout?.(provider) ?? Promise.resolve()),
-      ).catch((error) => {
-        // Modified by ZCode: 容错对齐上游 3.15.3（闭源修复 A2）。原写法在任一派生 provider
-        // 刷新失败时整体 reject；回调本身又挂在清理流程上，会把「清理损坏 OAuth 会话」一起拽失败，
-        // 用户面表现为连接套餐失败、必须重新登录。现把派生刷新的失败收敛到独立日志域，
-        // 清理照常完成；repo 层的 try/catch 兜底仍在（两层语义不同：repo 层保证清理不被阻断，
-        // 回调层留下可定位的失败日志）。不加重试：派生凭据随下次账号同步自然重建。
-        oauthCredentialRecoveryLogger.warn(
-          "refresh derived providers after corrupt OAuth cleanup failed",
-          { error },
-        );
-      });
-    },
-  });
+  const oauthCredentialRepo = new OAuthCredentialRepo(credentialService);
   const accountProviderApiKeyRemoteClient = new AccountProviderApiClient(apiClient);
   const accountProviderApiKeyResolver = new AccountProviderApiKeyResolver(
     accountProviderApiKeyRemoteClient.fetchRemoteData.bind(accountProviderApiKeyRemoteClient),
   );
   const accountProviderCredentialService = createAccountProviderCredentialService({
     credentialStore: accountProviderCredentialStore,
-    async loadOAuthAccessToken(family) {
+    loadOAuthAccessToken(family) {
       const oauthProviderId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
-      return (await oauthCredentialRepo.loadTokenSet(oauthProviderId))?.accessToken ?? null;
+      return oauthCredentialRepo.loadAccessToken(oauthProviderId);
     },
     resolveProviderApiKey: (family, accessToken) =>
       accountProviderApiKeyResolver.resolveProviderApiKey(
@@ -1716,7 +1714,7 @@ export function createLocalServices(options: {
       accountProviderConfigSource.dispose();
     },
   });
-  handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
+  const handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
     accountProviderCredentialStore,
     refreshAccountProviders: (reason: string) => accountProviderConfigSource.refresh(reason),
   });
@@ -1737,6 +1735,8 @@ export function createLocalServices(options: {
   const mcpSyncService = createMcpSyncService({
     // mcp/list 的 host 消费点收拢到 mcpSync 服务；真实状态检查仍在 agent 进程。
     listMcpServerStatuses: (params) => zcodeAgentService.listMcpServerStatuses(params),
+    // 工作区 MCP 信任决定同样只能在 agent 进程落盘：Declaration 摘要由它校验。
+    setWorkspaceMcpTrust: (params) => zcodeAgentService.setWorkspaceMcpTrust(params),
   });
   const pluginSyncService = createPluginSyncService();
   // Modified by ZCode: 增量自上游 aac47556——plugin-ui 桥服务族装配。
@@ -1782,11 +1782,6 @@ export function createLocalServices(options: {
   const subagentsService = createSubagentsService({
     isDesktopRuntime: true,
   });
-  const commandsService = createCommandsService({ isDesktopRuntime: true });
-  const hooksService = createHooksService({
-    grantWorkspaceHookTrust: (params) => zcodeAgentService.grantWorkspaceHookTrust(params),
-  });
-  const memoryService = createMemoryService();
   // 只要当前进程已经装配 Provider Runtime，就由该 Environment 自己的 Selection View
   // 决定执行就绪状态。Desktop-attached remote 也读取远端自己的 Config/Account Facts。
   const modelSelectionReadinessSource = providerRuntime.modelSelection;
@@ -2373,6 +2368,8 @@ export function createLocalServices(options: {
                 settings.askUserQuestionAutoResolutionEnabled !== false,
               nativeSearchEnhancementsEnabled: settings.nativeSearchEnhancementsEnabled !== false,
               memoryEnabled: settings.memoryEnabled === true,
+              // F14：工具搜索模式随 runtime-materialization 下发；缺席（老配置）= off。
+              ...(settings.toolSearchMode ? { toolSearchMode: settings.toolSearchMode } : {}),
               modelContextBudgetStrategy,
               // 工具与权限页的危险命令策略。缺席即严格（CLI 侧解释），所以这里原样透传
               // undefined 而不是补一份默认值 —— 补默认值会让"用户没配过"与"用户显式选了严格"
@@ -2385,20 +2382,28 @@ export function createLocalServices(options: {
                 : {}),
             };
           },
+          // X16：冷恢复订阅按工作区下发附加目录；与 composer/中枢同一份设置来源。
+          // desktop-attached-remote 不注入：远端 Host 自己持有设置，本地路径对远端无意义。
+          resolveWorkspaceAdditionalDirectories: async (workspaceKey: string) => {
+            const settings = await settingService.get();
+            const list = resolveWorkspaceAdditionalDirectoriesSetting(
+              settings.workspaceAdditionalDirectories,
+              workspaceKey,
+            );
+            return list.length > 0 ? list : undefined;
+          },
         }),
   });
   providerConnectivityAgentService = zcodeAgentService;
   // Helper health probe 短暂超时不应在 Computer Use turn 中途回收 Agent。resolver 会把 restart
   // 推迟到下一个 request/turn 边界；若 broker 确实已失效，当前 turn 会自然失败并由下一次请求恢复。
   hasActiveTurnRef = () => zcodeAgentService.hasActiveCuaOperationTurn();
-  // desktop-continuous UI 直接订阅 zcodeSessionService，绕开 ZCode task adapter 的
-  // mapServiceEvent 路径，导致 task_complete 永远不会写回 sqlite，侧边栏 spinner 不停。
-  // 在 services 层装配一个共享的 taskIndexRepo + syncer，session 任意入口都会唤醒
-  // shadow 订阅，把 runtime 终态收敛进 sqlite。
+  // 会话服务与任务适配器共享索引；每个工作区只建立一组 v4 摄入订阅。
   const taskIndexRepo = new TaskIndexRepo();
-  // 接线 onboarding 的「老用户」判定（上面 hasExistingLocalTaskRef 的落点）。
-  // 用 listTaskMetas 而非 countTasks：不传 workspacePath 即全量，与官方 hasExistingLocalTask 同义。
-  hasExistingLocalTaskRef.current = async () => (await taskIndexRepo.listTaskMetas({})).length > 0;
+  const onboardingRecordService = createOnboardingRecordService({
+    loadUserId: async () => (await oauthCredentialRepo.loadActiveUserProfile())?.id ?? null,
+    hasExistingLocalTask: () => taskIndexRepo.hasExistingTask(),
+  });
   const zcodeTaskIndexSyncer = createZCodeTaskIndexSyncer({
     agentService: zcodeAgentService,
     taskIndexRepo,
@@ -2611,12 +2616,44 @@ export function createLocalServices(options: {
     )
     .register(IClientScenesService, createClientScenesService({ apiClient }))
     .register(
+      IWorkspaceMaintenanceService,
+      // 工作区删除与数据清理（F7 后半）：自身持一个 tasks-index 句柄（一次性破坏性操作，
+      // busy_timeout + 既有 WAL 与宿主连接并存），登记进关闭链；顺序在服务内部固定为
+      // 「先删数据、注册表行最后删」。
+      (() => {
+        const maintenancePort = createSqliteWorkspaceMaintenancePort();
+        sqliteReposToClose.push(maintenancePort);
+        const maintenanceLogger = createServiceLogger("workspace-maintenance");
+        return createWorkspaceMaintenance({
+          database: maintenancePort,
+          activity: maintenancePort,
+          files: createFilesMaintenancePort(),
+          settings: createSettingsMaintenancePort({
+            read: () => settingService.get(),
+            update: (patch) => settingService.update(patch),
+          }),
+          registryChanged() {
+            void broadcastService
+              .send({ channel: WORKSPACE_REGISTRY_CHANGED_BROADCAST_CHANNEL, payload: {} })
+              .catch((error) => maintenanceLogger.warn("工作区列表刷新通知失败", { error }));
+          },
+          audit: {
+            record: async (entry) => {
+              // 本地审计：只进服务日志，不上报。
+              maintenanceLogger.info("workspace maintenance", entry);
+            },
+          },
+        });
+      })(),
+    )
+    .register(
       IWorkspaceRegistryService,
       // 工作区注册表（M1.3）：宿主只提供「怎么拿条目」，服务本身是纯计算。
       // 复用下面已经建好的共享 taskIndexRepo —— 既有的关闭链（sqliteReposToClose）
       // 已登记该句柄，这里不新开 sqlite 连接，也不新增第二个写者。
       createWorkspaceRegistryService({
         listEntries: () => taskIndexRepo.listWorkspaceRegistryEntries(),
+        readHiddenKeys: async () => (await settingService.get()).hiddenWorkspaceKeys,
       }),
     )
     .register(

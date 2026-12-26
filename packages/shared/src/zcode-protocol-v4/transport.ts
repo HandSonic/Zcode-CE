@@ -1,4 +1,4 @@
-// Modified by ZCode: 搬自上游 zai-org/ZCode aac47556 (Apache-2.0)；按本仓 docs/development/copy-and-format.md §3 去掉注释里的 markdown 强调，其余与上游一致。
+// Modified by ZCode: 规范注释，并显式校验上传文件名中的 NUL、CR、LF。
 import { localTtftFactsSchema } from "../localTtft.js";
 /* eslint-disable max-lines -- 三个 topic 的 logical/physical/candidate schema 必须共享同一通用传输声明，避免跨文件分叉。 */
 // 传输外壳：连接握手 / 订阅 / 帧信封。
@@ -13,7 +13,7 @@ import {
   timestampSchema,
 } from "./core.js";
 import { conversationDeltaSchema } from "./delta.js";
-import { conversationRowSchema, toolCallRowSchema } from "./rows.js";
+import { displayConversationRowSchema, toolCallRowSchema } from "./rows.js";
 import { sessionsIndexDeltaSchema, sessionsIndexSnapshotSchema } from "./sessions-index.js";
 import { WORKFLOW_RUN_STOP_REASONS } from "./workflow-observation-display.js";
 import { conversationSnapshotSchema } from "./snapshot.js";
@@ -336,6 +336,9 @@ export const V4_METHODS = {
   controllerResync: "v4/controller/resync",
   controllerUnsubscribe: "v4/controller/unsubscribe",
   conversationSubscribe: "v4/conversation/subscribe",
+  // 按明确 ID 查持久事实（exists/deleted + 摘要）：只读、无状态、超时重发安全，
+  // 且绝不创建/恢复运行实例（见 sessions-index.ts 的 reconcile params/result schema）。
+  sessionsIndexReconcile: "v4/sessionsIndex/reconcile",
   conversationResync: "v4/conversation/resync",
   conversationUnsubscribe: "v4/conversation/unsubscribe",
   // 行分页 query（rows/range）：只读、无状态、超时重发安全。
@@ -429,6 +432,9 @@ export const v4ConversationSubscribeParamsSchema = subscribeParamsSchema.extend(
   legacyTaskIds: z.array(z.string().min(1)).max(MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE).optional(),
   // 仅供 host→CLI cold resume 使用；live conversation 不消费该 hint。
   resumeThoughtLevel: z.string().trim().min(1).optional(),
+  // X16：冷恢复触发 runtime materialization 时由可信 host 下发（X16/Y19——恢复后附加目录
+  // 不能丢）。live 会话不消费：附加目录只在创建/恢复时进入 runtime。
+  additionalDirectories: z.array(z.string().trim().min(1)).max(256).optional(),
   /**
    * 这条订阅收不收 `workflowRun.*` 键级增量。与 `clientMode` 同族：由可信 host 从该连接的
    * clientHello 注入，面向 UI 的 subscribe 选不了它——一个客户端能不能认得增量是连接的事实，
@@ -520,8 +526,9 @@ export const v4ConversationRowsRangeParamsSchema = z.object({
 export type V4ConversationRowsRangeParams = z.infer<typeof v4ConversationRowsRangeParamsSchema>;
 
 export const v4ConversationRowsRangeResultSchema = z.object({
-  // rowId 升序。
-  rows: z.array(conversationRowSchema),
+  // rowId 升序。与 snapshot 的 rows.window 同一份逐行降级：历史回补读不懂的行同样退化成
+  // unreadable 占位行，否则「打开会话」修好了、「向上翻历史」仍会把整次查询拒掉。
+  rows: z.array(displayConversationRowSchema),
   // 服务端取值时的水位/纪元；与 fileChanges 等只读查询共用，避免跨 revision 拼接发布数据。
   atSeq: z.number(),
   atRevision: z.number().int().nonnegative(),
@@ -599,7 +606,7 @@ export type V4ConversationFileChangesResult = z.infer<typeof v4ConversationFileC
 // 判别联合，把一页只读事件塞进去等于把读放进写的词汇表，还要白背 baseRevision/幂等那套机制。
 
 /**
- * 事件日志一页的两道界，网关按它们取数（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md
+ * 事件日志一页的两道界，网关按它们取数（dynamic-workflow 执行引擎规约
  * 「Reading the journal」）。字节按存储里的序列化字节计、取协议单帧上限的四分之一：条数单独
  * 管不住字节，500 条带着大 report item 的事件足以顶到单帧上限。
  */
@@ -850,7 +857,7 @@ export const v4AttachmentBeginParamsSchema = z
       .string()
       .min(1)
       .max(255)
-      .regex(/^[^\0\r\n]+$/),
+      .refine((value) => !value.includes("\0") && !/[\r\n]/u.test(value)),
     mime: z
       .string()
       .min(3)

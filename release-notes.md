@@ -1,91 +1,85 @@
-# ZCode-CE
+## 中文
 
-## 与官方 3.15.1 的关系（本版基线）
+ZCode-CE 4.2.0-ce.1 是基于上游 4.2 的社区正式版，重点改进历史会话恢复、机器人审批和多端协作。
 
-本版从上游 `zai-org/ZCode` `v3.15.1`（`aac47556`，Apache-2.0，官方公告 2026-10-12：11 项新功能 + 12 项修复）移植。公告条目与本仓库的逐条对照（已跟进 / 部分跟进 / 未跟进（有意） / 不适用四档）见 `docs/development/upstream-sync.md` 的 v3.15.1 节。
+### 升级前
 
-- **已落地**：F2（HighSpeed 客户端面）、F3（危险命令确认）、F4（可视化交互界面）、F5（UI 插件 / MCP App，契约 + 桌面宿主 + 界面 + 服务桥）、F6/F7（工作流运行中改并发、保存复跑链、子代理单独指定模型）、F8（飞书群 + 独立话题：服务波次与 UI 接线）、F9（内置浏览器权限治理）、F10（Linux 托盘驻留）、F11（账户菜单套餐与复制用户 ID）、X1/X2/X3/X4/X5/X6/X8/X9/X11/X12，以及上游 3.15.3 闭源修复中的 OAuth 损坏会话清理容错（A2）。
-- **有意不搬**：F1「邀请好友·免费蹬蹬」是官方服务端运营活动（开源仓库零载荷）；F2 的服务端部分（抽卡权重与发卡逻辑）；上游 3.15.3 闭源的更新退出状态机与签名器守卫（经评估 CE 无对应链路与组件，依据见 upstream-sync v3.15.1 节）。
+- **首次启动前请退出桌面端、CLI 和后台服务，完整备份数据。** 不同版本默认共用数据。除了 `~/.zcode/`，请备份自定义数据目录、另行指定的会话库，并保留原凭据密钥或重新登录方式。
+- 启动时会话库升级到 `0027`。新会话记录所属项目，旧会话不自动归入项目。只支持 `0026` 的版本无法打开新库，3.17.x 也无法读取新加密的凭据。**回退需恢复升级前的完整备份**，备份后的改动不会自动合并。
+- npm 通过 `next` 分发，`latest` 可能指向旧版。用 `npm view zcode-ce dist-tags` 核对版本；需要固定本版时指定 `zcode-ce@4.2.0-ce.1`。无头部署请保留原密钥，新部署先[配置凭据密钥](https://github.com/Zcode-CE/Zcode-CE/blob/main/docs/operations/headless-server.md#5-凭据与数据目录)。
+- 项目技能目录和文件必须在工作树内。要继续使用工作树外的共享技能，请在用户配置的 `skills.roots` 中添加其目录。
+- 使用脚本入口的工作区钩子需要重新确认信任。之后脚本内容变化也会要求重新确认。
 
-## 新增功能
+### 变化与修复
 
-- **自主模式执行危险命令前会先征求确认**：危险命令（如删除、覆盖关键文件、提权操作）在执行前弹出确认，说明将要执行什么、为什么被判为危险；可在设置里调整确认粒度。此能力与既有的危险命令清单策略并存，不改变已有交互。
-- **消息流里可以直接展示可视化界面**：助手输出的 `::visualize` 引用现在会投影成有边界的桌面沙箱页面（gen-ui），而不是只剩一个文件链接；重复的 HTML 预览卡会自动去重。这些页面与 MCP 应用页面共用同一套准入与回收机制。
-- **支持 UI 插件（MCP App）**：MCP 应用可以带界面——插件在独立沙箱里运行页面、与宿主按声明申请权限（摄像头/麦克风/地理位置需确认、剪贴板写入按声明放行、macOS 走系统授权），工具调用与资源订阅按 lease 引用；插件市场声明与实际分发的口径在本版一并核对。不声明权限的调用一律拒绝。
-- **内置浏览器现在有网站权限管理**：内置浏览器（用于网页类任务）对摄像头、麦克风、剪贴板读取、地理位置、通知、MIDI、设备与屏幕共享等敏感能力**默认不自动放行**——每项都要你点头（访问此网站时允许 / 仅本次允许 / 不允许，20 秒超时按拒绝结算），设备类弹出选择器选具体设备。同意记录按站点持久化，可在设置页「网站权限」查看与清除，清除浏览器数据时一并联动。未知的新权限枚举一律拒绝，不会随 Electron 升级悄悄放权。
-- **Linux 下关闭窗口可驻留系统托盘**：Linux 对齐 Windows 的托盘驻留（设置开 + 托盘可用时关窗隐藏驻留）。托盘是否可用先检测系统的 StatusNotifier 支持，不可用时设置项置灰并回到既有的确认退出路径，不会失联；GNOME 类未装 AppIndicator 的环境会提示安装扩展。托盘右键菜单的「清空全部数据」改为「导出日志」（不再从右键菜单暴露清空操作）。
-- **账户菜单可查看套餐并复制用户 ID**：左下角账户菜单头部显示当前套餐与用户 ID，排查或报障时一键复制用户 ID（失败有明确提示）。
-- **工作流支持创建前调参、运行中改并发、保存复跑，子代理可单独指定模型**：创建工作流时即可配置参数（asks 设置面板与模型选择），运行中的工作流可以在确认窗里调整并发上限与单个子代理使用的模型（向下取整、回到默认与会话模型三态语义），保存后的工作流可直接复跑；工作流记录里也会如实呈现每个子代理实际使用的模型。工作流时间线的渲染（站点、孔洞、填充、脊线）整体对齐了上游 3.15.1 的 A-prime 形态。
-- **GLM HighSpeed 加速卡界面（客户端面）**：命中加速时本轮消息出现紫色流光卡片与激活动效，带到期时钟与剩余时长（节省时长标签）；卡片可分享。加速上下文在切走再切回时从「恢复」态继续，不重播扩散动画；卡过期后不再把普通输出染成加速样式。发卡与抽奖逻辑属官方服务端，本版只包含客户端展示与交互。
+- 导入历史会话后立即重启，任务列表也能补回记录。重启不会把旧会话误报为刚完成的任务。
+- 个别无法读取的记录可单独标出。恢复对话时保留文字分段和工具调用顺序，桌面和远控同时查看时不再重复显示同一次工具更新。
+- 从列表移除工作区后，连接同一主机的各端都会隐藏它。已打开的标签页和数据保留，重新打开工作区即可恢复显示。
+- 网页远控只列出当前连接。轮换令牌不会断开已连接的浏览器；要停止访问，请同时断开连接。
+- 机器人绑定码只能兑换一次，旧码不能恢复已撤回的工作区权限。用按钮、`/approve` 或 `/deny` 处理过的请求不会重复生效。
+- 定时任务和「立即运行」的结果只在工作台查看，不转发到已绑定的聊天。派发期间暂停任务，迟到的回执不会再让任务自动启用。
 
-- **飞书群里可以开独立话题协作**：群里的机器人交互自动归入话题上下文——话题的准备态、历史、续接、附件与资源都在话题内隔离，互不串线；群成员名册可查，投递有节流与队列卡防刷屏；@提及与反向回复走严格解析。与 CE 既有形态一致：IM 机器人（Bot Channel）默认关闭、用户同意后开启，Web 自托管控制默认开。
+### 数据与工具
 
-## 体验优化
+- 桌面端优先把凭据密钥放在系统凭据库；首次设置时若系统库不可用，可使用本机私有密钥文件。
+- 退出共用数据目录的应用后，可用 `zcode credentials inspect` 检查登录凭据。`recover` 和 `clear-accounts` 需要在终端单独确认，写入前会备份原件。请先尝试找回原密钥。
+- 切换桌面数据目录前，请先停止 Web 服务并退出共用目录的其他实例。确认后应用会关闭窗口、复制数据并验证凭据，再重启。原件保留，已有数据的目标不会被覆盖。取消清除数据也不会退出套餐页。
+- MCP 连接默认按会话隔离。可以在表单或 JSON 中指定同一工作区共享；切换后需重新确认信任。
+- 已启用目录中的技能发生变化后，下一轮输入或调用就能读取新内容。MCP 服务断开后不再展示已失效的工具。
+- 桌面启动后会重新检查更新，不会把遗留的版本说明当成可安装的更新。Linux 下正式版和预览版使用各自的桌面条目和图标。
+- 读取凭据失败时保留原数据。导出的诊断包会跳过二进制和无法解码的日志，并列出跳过原因及数量。
+- 一个输入框最多可添加 10 个附件。预览 SVG 时可下载原文件或添加到聊天。模型能否处理附件仍取决于供应商。
+- Git 自动读取不运行仓库配置的外部转换。修复了 `uniq` 写出文件被误判为只读、中文链接末尾标点进入预览地址及截断文字导致部分模型拒绝请求的问题。
+- 前台写入记忆文件与其他文件遵循同一权限规则。按平台扩展名识别的可执行文件打开前需要确认，默认取消；无扩展名的可执行文件不触发该提示。工作流脚本、窗口导航、自定义 CA 校验及日志脱敏也有改进。
+- 过长的技能描述会截短并告警，正文和源文件不变。SSH 上传中断会返回错误，取消重连后不会再接入旧连接。
+- 修复 Windows 建锁时偶发的权限错误和搜索工具解包失败。修复 macOS 内置终端无法启动的问题，安装包只保留目标平台的凭据库。
 
-- **更新下载失败后自动复查**：下载失败或下载完成（发现已下载版本被更高版本取代）时自动发起新一轮检查，而不是停在原地等手动点；检查进行中的复查会收口后补一次，不会丢。轮询节奏改为无目标 15 分钟、有可见更新目标 2 分钟；已发现的更新目标不会被中间态闪掉或清掉。
-- **内置浏览器打开本地文件不再失败**：`file:` 链接改用系统默认应用打开（复用既有的路径打开实现），而不是对 file 协议无效果的 `shell.openExternal`。
-- **多个工作区同时启动时更省内存**：启动预热从「最近使用的 3 个工作区」收敛为「当前工作区 1 个」——会话进程没有闲置回收，常驻 3 份进程内存不划算；切到最近项目的冷启动收益通过按需加载获得。
-- **登录身份验证失败时的恢复更稳**：清理损坏的 OAuth 会话后刷新派生登录方式失败时，不再让整个清理流程报错（此前会出现设置页「连接套餐失败、需要重新登录」）；失败信息收敛到独立日志域，便于定位。
+### 已知限制与反馈
 
-## 问题修复
+- Linux x64 已验证本地会话导入、重启和重新打开。Windows 和 macOS 的安装、升级和系统凭据库恢复，跨版本回退、手机与电脑同时操作及在线模型仍需实机验证。
+- 首次连接 SSH、WSL 或 Docker 工作区需要与客户端版本一致的远端组件。发布根缺少对应清单时无法自动安装。
+- 社区版不含官方浏览器扩展和账户加油包，未覆盖上游全部新增模型。
+- [提交反馈](https://github.com/Zcode-CE/Zcode-CE/issues/new)时请附版本、系统和架构、出错前的操作、预期与实际结果。升级问题请注明原版本。请勿公开密钥、带令牌的链接、完整日志或会话内容。
 
-- **加速回合中编辑的消息不再丢失**：此前在加速回合进行中编辑并重发消息，完成通知会被「分支过期」逻辑丢弃，界面永远转圈、取消也报「任务不在运行」。现在编辑重发只认本次重新准备的加速凭据，且在新旧消息的递送竞态里按原子排队处理，旧消息被截断时新消息不会随之丢失。
-- **工作流恢复或修改后任务状态显示正确**：任务卡片里执行者与会话身份的对应关系在恢复、改并发、换模型后保持一致（跟随上游的会话身份语义一并修正）。
-- **群聊里的 @提及识别更准**：提及与反向回复改用严格的公共解析（三端共用同一份模式），Host 来源可核对，不再按松散文本匹配。
-- **额度已满时看得到重置机会入口**：重置机会（含完成的任务带回的余量）不再因「额度已满」被隐藏；完成提示带上剩余机会数。
-- **窗口大小变化时对话不再跳动**：视口尺寸变化时测高与吸底在同一批次内同步提交，不再「先按旧高度吸底、下一帧测高后再跳一次」。
-- **Windows 链接启动应用更安全**：注册为默认协议处理者时，在 URL 位置前插入参数终止符，链接里的特殊字符不会再被拆成 Electron 启动开关（此前可注入调试、GPU 等开关）。
+## English
 
-## 本版尚未验证
+ZCode-CE 4.2.0-ce.1 is a stable community release based on upstream 4.2. It improves conversation recovery, bot approvals and collaboration across devices.
 
-- **JetBrains/Windows deep-link 加固未在真机验证**：注册表命令行的核对在 Linux 开发环境下无法执行。
-- **内置浏览器的权限弹窗与插件沙箱未在真实 Electron 窗口里逐屏看过**：会话级真实行为（session 清除断言）已在真实 Electron 上验证；门控行为有单测覆盖，渲染态与真实 webview attach 未做逐屏端到端验证（需要 dev:desktop 联调一轮）。
-- **工作流并发上限的两条界（ceiling 与 limit）语义重构后，与既有钳制行为并存**：两路并存的行为差异由本版回归测试覆盖，长期使用反馈待观察。
-- **GLM HighSpeed 卡片依赖官方服务端下发**：客户端展示与交互已实现，但命中加速的实际下发、到期与节省时长标签的数值未做线上验证。
+### Before upgrading
 
----
+- **Quit the desktop app, CLI and background services and make a full backup before first launch.** Versions share data by default. Back up `~/.zcode/` and any custom data or session database locations. Keep the original credential key or a way to sign in again.
+- Startup upgrades the session database to `0027`. New sessions record their project. Existing sessions are not reassigned. Versions that only support `0026` cannot open the upgraded database, and 3.17.x cannot read newly encrypted credentials. **Rolling back requires your full pre-upgrade backup.** Later changes are not merged automatically.
+- We publish to the npm `next` tag. `latest` may point to an older version. Check `npm view zcode-ce dist-tags` or pin `zcode-ce@4.2.0-ce.1` for this release. Keep the original key on headless servers. For new deployments, [configure a credential key](https://github.com/Zcode-CE/Zcode-CE/blob/main/docs/operations/headless-server.md#5-凭据与数据目录) first.
+- Project skills must stay within the working tree, including linked folders and files. Add external shared folders to `skills.roots` in your user settings.
+- Review workspace hooks with script entry points again. Changes to script contents also require renewed trust.
 
-# English
+### Changes and fixes
 
-## Relationship to official 3.15.1 (this release's baseline)
+- Imported conversations reappear in the task list even if you restart immediately after importing. Restarting no longer reports old sessions as newly completed.
+- Individual unreadable entries can be flagged separately. Restored sessions preserve text blocks and tool order. Desktop and remote clients no longer show the same live tool update twice.
+- Removing a workspace hides it on all clients connected to the same host. Open tabs and data stay intact. Reopen the workspace to show it again.
+- Web control lists active connections only. Rotating the token does not close existing connections. Disconnect them separately to end access.
+- Bot pairing codes are single-use and cannot restore revoked workspace access. An approval handled by a button, `/approve` or `/deny` cannot take effect twice.
+- Scheduled runs and Run now keep results in the workbench, even when a chat is linked. A late acknowledgment no longer re-enables a task paused during dispatch.
 
-This release ports from upstream `zai-org/ZCode` `v3.15.1` (`aac47556`, Apache-2.0; official announcement 2026-10-12: 11 features + 12 fixes). The entry-by-entry ledger (synced / partially synced / intentionally not synced / not applicable) is in the v3.15.1 section of `docs/development/upstream-sync.md`.
+### Data and tools
 
-- **Landed**: F2 (HighSpeed client side), F3 (dangerous-command confirmation), F4 (visualization surface), F5 (UI plugins / MCP App — contract, desktop host, UI surface and service bridge), F6/F7 (in-run concurrency adjustment, save-and-rerun chain, per-subagent model), F8 (Feishu groups + standalone topics: service wave and UI wiring), F9 (embedded-browser permission governance), F10 (Linux close-to-tray), F11 (account menu plan + copy user ID), X1/X2/X3/X4/X5/X6/X8/X9/X11/X12, plus the corrupt-OAuth-session cleanup tolerance from upstream's closed-source 3.15.3 (A2).
-- **Intentionally not ported**: F1 "invite friends" is an official server-side campaign (zero payload in the open-source repository); the server-side parts of F2 (lottery weights and issuance); upstream 3.15.3's closed-source update-exit state machine and signer guards (CE has no corresponding link or component — rationale in the upstream-sync v3.15.1 section).
+- The desktop app prefers the system credential store for the encryption key. If unavailable at initial setup, a private local key file can be used.
+- Quit apps sharing the data folder before running `zcode credentials inspect`. Try restoring the original key first. Both `recover` and `clear-accounts` require separate terminal confirmation and back up the original before writing.
+- Stop the web service and quit other instances before changing the desktop data folder. After confirmation, the app closes its windows, copies data, verifies credentials and restarts. It keeps the original and refuses to overwrite an existing data set. Canceling a reset also preserves the plan page sign-in.
+- MCP connections are isolated per session by default. You can enable sharing within a workspace in the form or JSON. Changing isolation requires renewed trust.
+- Changes to skills in enabled directories are picked up on the next turn or invocation. Disconnected MCP servers no longer advertise stale tools.
+- Desktop checks for updates again on startup instead of treating cached release notes as a ready installer. On Linux, production and preview builds have separate desktop entries and icons.
+- Failed credential reads leave the original data intact. Diagnostic archives skip binary and undecodable logs and list the counts by reason.
+- Attach up to 10 files per message. Download the original SVG or add it to chat from the preview. Supported formats still depend on the model provider.
+- Automatic Git reads skip external conversions. Fixed file-writing `uniq` commands being classified as read-only, trailing Chinese punctuation in preview links and requests rejected by some models after text truncation.
+- Foreground memory writes follow normal file permissions. Files identified as executable by their platform-specific extension require confirmation, with Cancel as the default. Extensionless executables do not trigger this prompt. Workflow isolation, window navigation, custom CA validation and log redaction have also been tightened.
+- Long skill descriptions are shortened with a warning. Source files and skill bodies remain intact. Interrupted SSH uploads now report a failure, and canceled reconnects cannot restore a stale connection.
+- Fixed intermittent lock errors and search tool extraction on Windows. The built-in terminal now starts on macOS, and packages include only the credential module for the target platform.
 
-## New features
+### Known limitations and feedback
 
-- **Dangerous commands now ask before executing in autonomous mode**: dangerous operations (deletions, overwriting key files, privileged actions) prompt a confirmation explaining what will run and why it was classified as dangerous; confirmation granularity is configurable. This coexists with the existing dangerous-command policy without changing current interactions.
-- **The message stream can render visualization surfaces directly**: `::visualize` references in assistant output now project into a bounded desktop sandbox page (gen-ui) instead of leaving only a file link; duplicate HTML preview cards are deduplicated. These pages share the same admission and eviction mechanism as MCP application pages.
-- **UI plugins (MCP App) are supported**: MCP applications can ship a UI — plugin pages run in an isolated sandbox, request permissions by declaration (camera/microphone/geolocation require confirmation, clipboard-write allowed by declaration, macOS goes through system authorization), and tool calls / resource subscriptions are lease-referenced; the plugin manifest-vs-actually-distributed surface was reconciled in this release. Undeclared permission requests are denied.
-- **The embedded browser now has site permission management**: sensitive capabilities — camera, microphone, clipboard read, geolocation, notifications, MIDI, devices, screen sharing — are **no longer auto-approved**: each requires your decision (allow on this site / allow once / deny; 20 s timeout counts as deny), with device pickers for device-type permissions. Consent is persisted per site, viewable and clearable in Settings → "Site permissions", and cleared together with browser data. Unknown permission enums are denied outright, so new Electron permissions cannot silently grant access.
-- **Closing the window on Linux can now keep the app in the system tray**: Linux reaches parity with Windows' close-to-tray (when enabled and a tray is available, closing hides to tray). Tray availability is detected via StatusNotifier support; when unavailable the setting is disabled and the existing confirm-quit path is used (you never lose control). GNOME-style desktops without AppIndicator get an install hint. The tray context menu's "clear all data" became "export logs" (no longer exposing destructive cleanup from the tray).
-- **The account menu shows your plan and copies your user ID**: the account menu footer shows the current plan badge and user ID; a one-click copy for support tickets (failures are reported clearly).
-- **Workflows support pre-create settings, in-run concurrency adjustment, save-and-rerun, and per-subagent models**: creation-time parameter configuration (asks settings panel and model choice); the confirmation pane adjusts a running workflow's concurrency cap and the model used by individual subagents (floor / back to default / session model, three-state semantics); saved workflows can be rerun directly; the per-run record honestly shows which model each subagent actually used. The workflow timeline rendering (stations, holes, fills, spine) is aligned with upstream 3.15.1's A-prime shape.
-- **GLM HighSpeed card UI (client side)**: an accelerated turn shows a purple animated card with activation effect, expiry clock and remaining time saved; the card is shareable. Acceleration context resumes (not replays) when switching away and back; once a card expires, ordinary output is no longer styled as accelerated. Issuance and the lottery are official server-side; this release contains only the client presentation and interaction.
-
-- **Standalone topic collaboration in Feishu groups**: bot interactions in a group are scoped to their own topic context — preparation state, history, continuation, attachments and resources are all isolated per topic and never cross wires; the group member directory is queryable, delivery is throttled with queue cards to prevent flooding, and @mentions and reverse replies use the strict parser. Consistent with CE's existing posture: the IM bot channel (Bot Channel) is off by default and enabled only with your consent, while the self-hosted Web console stays on by default.
-
-## Improvements
-
-- **Update checks resume automatically after a download failure**: a failed download — or a completed download superseded by a newer version — triggers a fresh check instead of waiting for a manual click; rechecks queued during an in-flight check run once it settles. Polling cadence is now 15 min with no target and 2 min with a visible update target; a discovered update target is no longer flickered away or cleared by intermediate states.
-- **Opening local files from the embedded browser works again**: `file:` links are handed to the system default app (reusing the existing path-opener) instead of `shell.openExternal`, which is a no-op for the file scheme on many platforms.
-- **Startup uses less memory with multiple workspaces**: warm-up narrowed from the 3 most-recent workspaces to just the active one — CLI sessions have no idle reaping, so 3 resident processes per window did not pay off; recent-project cold starts are covered by on-demand loading.
-- **Login recovery is more robust**: when refreshing derived providers after a corrupt OAuth session cleanup fails, the cleanup itself no longer errors out (previously the settings page showed "connection plan failed, please log in again"); failures are captured in a dedicated log domain for diagnosis.
-
-## Fixes
-
-- **Edited messages no longer get lost during accelerated turns**: previously, editing and resending a message while an accelerated turn was running had its completion notification dropped by the branch-expiry logic, leaving the UI spinning and cancel reporting "task not running". The edit-resend now only accepts the freshly prepared acceleration credential, and the delivery race between old and new messages is queued atomically, so a truncated old message no longer takes the new one with it.
-- **Task status is correct after workflow restore or modification**: the executor-to-session mapping stays consistent across restore, concurrency changes and model switches (fixed together with the upstream session-identity semantics).
-- **@mentions in group chats are recognized correctly**: mentions and reply notifications use a strict shared parser (one schema across all three ends) with verifiable host provenance, instead of loose text matching.
-- **Quota-reset opportunities are visible when quota is exhausted**: remaining opportunities (including those brought back by completed runs) are no longer hidden behind the "quota full" state; completion notices carry the remaining count.
-- **The conversation no longer jumps when the window is resized**: height measurement and stick-to-bottom now commit in the same synchronous batch, instead of "sticking with stale heights first and jumping again after the next frame's measurement".
-- **Launching the app from a link on Windows is safer**: when registering as the default protocol handler, an argument terminator is inserted before the URL position, so special characters in links can no longer be split into Electron launch switches (which previously allowed injecting debug/GPU flags).
-
-## Not yet verified in this version
-
-- **The Windows deep-link hardening was not verified on a real Windows machine**: registry command-line inspection cannot run from a Linux dev environment.
-- **The embedded-browser permission prompts and the plugin sandbox have not been seen in a real Electron window**: session-level behavior (session-clear assertions) was verified on a real Electron run; gating behavior is unit-tested, while rendered state and real webview attach were not verified screen by screen end to end (needs a dev:desktop pass).
-- **After the workflow concurrency two-bounds (ceiling vs limit) rework, the new semantics coexist with the existing clamp behavior**: the differences are covered by this release's regression tests; long-term behavior under real use remains to be seen.
-- **The GLM HighSpeed cards depend on official server-side issuance**: the client presentation and interaction are implemented, but actual accelerated delivery, expiry and the remaining-time labels were not verified against the live service.
+- Local session import, restart and reopening were verified on Linux x64. Windows and macOS installation, upgrades and credential recovery still need testing on target systems, as do rollback, simultaneous phone and desktop use, and live model providers.
+- First-time setup for SSH, WSL and Docker workspaces needs remote components matching the client version. Automatic installation fails if the distribution server lacks that version's manifest.
+- The community edition does not include the official browser extension or account add-ons, and does not support every new upstream model.
+- When [reporting an issue](https://github.com/Zcode-CE/Zcode-CE/issues/new), include the version, OS and architecture, steps, expected result and actual result. For upgrades, include the previous version. Omit keys, token-bearing links, full logs and private conversations.

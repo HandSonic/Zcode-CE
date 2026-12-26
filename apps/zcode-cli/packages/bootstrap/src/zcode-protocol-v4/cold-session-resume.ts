@@ -12,6 +12,20 @@
 import type { MessageWithParts } from "@zcode/contracts";
 import type { ZCodeWorkspaceRef } from "@zcode/shared";
 
+/** 等待的是同一实例的 READY 水位，不是另一个工作区的访问许可。 */
+export function assertResumeScope(
+  expected: ZCodeWorkspaceRef | undefined,
+  requested: ZCodeWorkspaceRef | undefined,
+): void {
+  if (
+    expected?.workspaceKey !== requested?.workspaceKey ||
+    expected?.workspacePath !== requested?.workspacePath ||
+    expected?.workspaceIdentity?.trim() !== requested?.workspaceIdentity?.trim() ||
+    expected?.remoteSessionId !== requested?.remoteSessionId
+  )
+    throw new Error("Session workspace changed during activation");
+}
+
 export type ColdSessionResumeOutcome =
   | { status: "resumed"; persistedMessages?: MessageWithParts[] }
   | { status: "notFound" };
@@ -22,6 +36,7 @@ interface ColdSessionResumeHost {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
+    additionalDirectories?: string[],
   ): Promise<ColdSessionResumeOutcome>;
   onDebug?(message: string): void;
   onError?(scope: string, error: unknown, context?: Record<string, unknown>): void;
@@ -42,7 +57,13 @@ class V4SubscribeSessionUnavailableError extends Error {
 
 export class ColdSessionResumeCoordinator {
   /** sessionId → 进行中的 runtime activation；settle 后立即释放。 */
-  private readonly flights = new Map<string, Promise<MessageWithParts[] | undefined>>();
+  private readonly flights = new Map<
+    string,
+    {
+      workspace?: ZCodeWorkspaceRef;
+      pending: Promise<MessageWithParts[] | undefined>;
+    }
+  >();
 
   constructor(private readonly host: ColdSessionResumeHost) {}
 
@@ -50,18 +71,25 @@ export class ColdSessionResumeCoordinator {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
+    additionalDirectories?: string[],
   ): Promise<MessageWithParts[] | undefined> {
     const inFlight = this.flights.get(sessionId);
     if (inFlight) {
       this.host.onDebug?.(`cold resume joined existing flight session=${sessionId}`);
-      return inFlight;
+      assertResumeScope(inFlight.workspace, workspace);
+      return inFlight.pending;
     }
     this.host.onDebug?.(`cold resume flight created session=${sessionId}`);
-    const flight = this.resume(sessionId, resumeThoughtLevel, workspace).finally(() => {
-      this.flights.delete(sessionId);
+    const flight: Promise<MessageWithParts[] | undefined> = this.resume(
+      sessionId,
+      resumeThoughtLevel,
+      workspace,
+      additionalDirectories,
+    ).finally(() => {
+      if (this.flights.get(sessionId)?.pending === flight) this.flights.delete(sessionId);
       this.host.onDebug?.(`cold resume flight cleared session=${sessionId}`);
     });
-    this.flights.set(sessionId, flight);
+    this.flights.set(sessionId, { workspace, pending: flight });
     return flight;
   }
 
@@ -73,6 +101,7 @@ export class ColdSessionResumeCoordinator {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
+    additionalDirectories?: string[],
   ): Promise<MessageWithParts[] | undefined> {
     const resume = this.host.resumePersistedSession;
     if (!resume) {
@@ -84,9 +113,18 @@ export class ColdSessionResumeCoordinator {
     }
     let outcome: ColdSessionResumeOutcome;
     try {
-      outcome = workspace
-        ? await resume.call(this.host, sessionId, resumeThoughtLevel, workspace)
-        : await resume.call(this.host, sessionId, resumeThoughtLevel);
+      // X16：workspace 与附加目录必须作为位置参数按序透传——只带 workspace 的 3 参调用
+      // 属于旧宿主形态，附加目录只能在「至少传到 workspace」时出现。
+      outcome =
+        workspace || additionalDirectories?.length
+          ? await resume.call(
+              this.host,
+              sessionId,
+              resumeThoughtLevel,
+              workspace,
+              additionalDirectories,
+            )
+          : await resume.call(this.host, sessionId, resumeThoughtLevel);
     } catch (error) {
       this.host.onError?.("v4.subscribe.resume", error, {
         phase: "resumePersistedSession",

@@ -1,4 +1,5 @@
 import {
+  getUnsupportedModelInputMediaKind,
   ModelErrorCode,
   ModelFailureReason,
   ModelProtocolError,
@@ -12,6 +13,7 @@ import {
   type ModelProviderId,
   type ModelRequest,
   type ModelResult,
+  type ToolSearchCapability,
 } from "@zcode/contracts";
 
 export interface ModelExecutionRequest extends Omit<ModelRequest, "options"> {
@@ -24,6 +26,8 @@ export interface ModelExecutor {
 }
 
 export interface CreateModelOptions {
+  /** provider 对工具搜索的声明能力；由 runner 按 api 类型与访问方式推导后注入。 */
+  requestCapabilities?: { readonly toolSearch?: ToolSearchCapability };
   providerId: ModelProviderId;
   modelId: ModelId;
   displayName?: string;
@@ -38,6 +42,7 @@ export function createModel(input: CreateModelOptions): Model {
 }
 
 class ExecutableModel implements Model {
+  readonly requestCapabilities?: { readonly toolSearch?: ToolSearchCapability };
   readonly providerId: ModelProviderId;
   readonly modelId: ModelId;
   readonly displayName?: string;
@@ -47,6 +52,7 @@ class ExecutableModel implements Model {
   private readonly executor: ModelExecutor;
 
   constructor(input: CreateModelOptions) {
+    this.requestCapabilities = input.requestCapabilities;
     this.providerId = input.providerId;
     this.modelId = input.modelId;
     this.displayName = input.displayName;
@@ -59,6 +65,7 @@ class ExecutableModel implements Model {
   bind(options?: ModelOptions): Model {
     if (!options || Object.keys(options).length === 0) return this;
     return new ExecutableModel({
+      requestCapabilities: this.requestCapabilities,
       providerId: this.providerId,
       modelId: this.modelId,
       displayName: this.displayName,
@@ -82,6 +89,7 @@ class ExecutableModel implements Model {
     validateRequestProperties(this.properties, request);
     const requestOptions = request.options ?? {};
     return {
+      toolSearchEnabled: request.toolSearchEnabled,
       messages: request.messages,
       tools: request.tools,
       responseJsonSchema: request.responseJsonSchema,
@@ -163,23 +171,9 @@ function validateRequestProperties(properties: ModelProperties, request: ModelRe
   for (const message of request.messages) {
     if (!Array.isArray(message.content)) continue;
     for (const block of message.content) {
-      if (block.type === "image" && !properties.inputFormat.supportsImage) {
-        throw invalidRequest("Model does not support image input");
-      }
-      if (
-        block.type === "file" &&
-        block.mediaType.toLowerCase() === "application/pdf" &&
-        !properties.inputFormat.supportsPdf
-      ) {
-        throw invalidRequest("Model does not support PDF input");
-      }
-      if (
-        block.type === "file" &&
-        block.mediaType.toLowerCase().startsWith("video/") &&
-        !properties.inputFormat.supportsVideo
-      ) {
-        throw invalidRequest("Model does not support video input");
-      }
+      // 与历史投影共用判据：已提取的 PDF 文本不是文件数据，视频则有 video / file 两种表示。
+      const unsupported = getUnsupportedModelInputMediaKind(block, properties.inputFormat);
+      if (unsupported) throw invalidRequest(`Model does not support ${unsupported}`);
     }
   }
 }

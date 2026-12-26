@@ -1,3 +1,4 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 prompt 快照（system 字节稳定）。
 import {
   CoreErrorType,
   RewindStrategy,
@@ -7,12 +8,7 @@ import {
   createPartId,
   parseWorkspaceCheckpointArtifact,
 } from "../deps.js";
-import type {
-  MessageId,
-  SessionId,
-  TraceContext,
-  WorkspaceCheckpointArtifact,
-} from "../deps.js";
+import type { MessageId, SessionId, TraceContext, WorkspaceCheckpointArtifact } from "../deps.js";
 import {
   selectCheckpointsForMessages,
   formatWorkspaceForkAtMessageNoticeBody,
@@ -28,6 +24,7 @@ import {
 } from "./session-fork.js";
 import type { WorkspaceRewindRestoredFile, WorkspaceForkResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 
 export async function restoreWorkspaceCheckpointFiles(
   runtime: AgentRuntimeInternal,
@@ -98,7 +95,7 @@ export async function forkWorkspaceAtMessage(
     });
   }
 
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: {
@@ -199,6 +196,7 @@ export async function forkWorkspaceAtMessage(
   const forkedSessionId = await createForkedSession(this, {
     forkedSessionId: options.forkedSessionId,
     parentSession,
+    traceContext: options.traceContext,
   });
   const forkHistoryMessages = buildForkHistoryMessages(
     parentMessages,

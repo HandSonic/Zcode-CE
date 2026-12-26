@@ -1,3 +1,4 @@
+// Modified by ZCode: 3.16.2 的 sessionsIndexReconcile 契约；与 82a618d4 对齐冷摘要的可选 lastOutcome。
 // sessions-index topic：列表活性数据源；conflated 最新态，永不溢出。
 import { z } from "zod";
 import { timestampSchema } from "./core.js";
@@ -26,6 +27,8 @@ export const pendingInteractionSummarySchema = z.object({
 });
 export type PendingInteractionSummary = z.infer<typeof pendingInteractionSummarySchema>;
 
+const lastOutcomeSchema = z.enum(["completed", "error", "interrupted"]);
+
 export const sessionSummarySchema = z.object({
   sessionId: z.string(),
   workspaceId: z.string(),
@@ -36,6 +39,8 @@ export const sessionSummarySchema = z.object({
   // optional 是为了兼容旧 sessions-index frame / 旧持久化摘要。
   titleSource: sessionMetaStateSchema.shape.titleSource.optional(),
   phase: sessionPhaseSchema,
+  // 与实时 phase 分开：旧冷摘要的 completedSuccess 占位不证明上一轮成功。
+  lastOutcome: lastOutcomeSchema.optional(),
   sessionEnded: z.boolean(),
   // 列表小圆点用（此处保留布尔，避免为侧栏订阅整个 backgroundWorks）。
   hasBackgroundWork: z.boolean(),
@@ -55,6 +60,46 @@ export const sessionSummarySchema = z.object({
 });
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
 
+export function taskStatusFromOutcome(outcome: SessionSummary["lastOutcome"]) {
+  if (outcome === "error") return "error";
+  if (outcome === "completed" || outcome === "interrupted") return "completed";
+  return undefined;
+}
+
+/** 旧冷摘要用 completedSuccess 占位；没有执行结果时不能冲掉索引里的失败，也不能延续过期的运行态。 */
+export function resolveSessionTaskStatus(
+  summary: Pick<SessionSummary, "phase" | "lastOutcome">,
+  persisted?: "running" | "completed" | "error",
+): "running" | "completed" | "error" | undefined {
+  switch (summary.phase) {
+    case "prewarming":
+    case "running":
+      return "running";
+    case "error":
+      return "error";
+    case "completedInterrupted":
+      return "completed";
+    case "completedSuccess":
+      return (
+        taskStatusFromOutcome(summary.lastOutcome) ??
+        (persisted === "running" ? undefined : persisted)
+      );
+    case "draft":
+      return undefined;
+  }
+}
+
+/** 只认亲历的执行收口；草稿可因控制输入变成可见会话，但不产生执行通知。 */
+export function isSessionTerminalTransition(
+  previous: SessionSummary["phase"] | undefined,
+  next: SessionSummary["phase"],
+): boolean {
+  return (
+    (previous === "running" || previous === "prewarming") &&
+    (next === "completedSuccess" || next === "completedInterrupted" || next === "error")
+  );
+}
+
 export const sessionsIndexSnapshotSchema = z.object({
   protocolVersion: z.literal(1),
   workspaceId: z.string(),
@@ -71,6 +116,46 @@ export const sessionsIndexDeltaSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("session.removed"), sessionId: z.string() }),
 ]);
 export type SessionsIndexDelta = z.infer<typeof sessionsIndexDeltaSchema>;
+
+export const SESSIONS_INDEX_RECONCILE_LIMIT = 256;
+
+/** snapshot 缺席不是删除；按明确 ID 查询持久事实，不会创建或恢复运行实例。 */
+export const sessionsIndexReconcileParamsSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    sessionIds: z.array(z.string().min(1)).max(SESSIONS_INDEX_RECONCILE_LIMIT),
+    checkDeletion: z.boolean().optional(),
+  })
+  .strict();
+export type SessionsIndexReconcileParams = z.infer<typeof sessionsIndexReconcileParamsSchema>;
+export const sessionsIndexReconcileResultSchema = z
+  .object({
+    sessions: z
+      .array(
+        z.discriminatedUnion("exists", [
+          z
+            .object({ sessionId: z.string(), exists: z.literal(false), deleted: z.literal(false) })
+            .strict(),
+          z
+            .object({
+              sessionId: z.string(),
+              exists: z.literal(true),
+              deleted: z.boolean(),
+              // 只在显式预检时返回。旧端的缺省值不代表允许删除。
+              canDelete: z.boolean().optional(),
+              title: z.string(),
+              titleSource: sessionMetaStateSchema.shape.titleSource,
+              createdAt: timestampSchema,
+              updatedAt: timestampSchema,
+              lastOutcome: lastOutcomeSchema.optional(),
+            })
+            .strict(),
+        ]),
+      )
+      .max(SESSIONS_INDEX_RECONCILE_LIMIT),
+  })
+  .strict();
+export type SessionsIndexReconcileResult = z.infer<typeof sessionsIndexReconcileResultSchema>;
 
 /** sessions-index topic key 构造（与 parseSessionsIndexTopic 对偶）。 */
 export function sessionsIndexTopic(workspaceId: string): string {

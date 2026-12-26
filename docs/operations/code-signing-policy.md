@@ -39,8 +39,8 @@ Foundation；它的含义是「SignPath Foundation 验证过这个二进制由�
 | 发布流程说明 | [`docs/operations/release.md`](release.md)                             |
 | CI 说明      | [`docs/operations/ci.md`](ci.md)                                       |
 
-构建在 GitHub Actions 上执行（`ubuntu-latest` 与 `windows-latest`），产物上传到本仓库的
-GitHub Release。签名的二进制来自这些 Release 产物，不来自开发者本机。
+构建在 GitHub Actions 上执行（平台矩阵定义在 `release.yml`），产物上传到本仓库的 GitHub Release。
+签名的二进制来自这些 Release 产物，不来自开发者本机。
 
 ## 隐私政策
 
@@ -52,9 +52,8 @@ GitHub Release。签名的二进制来自这些 Release 产物，不来自开发
 | ------------ | ----------------------------------------------------------------------------------- |
 | **遥测**     | 已移除官方发行版中的遥测与监控组件。使用自带 API 时，不产生与官方服务相关的后台上报 |
 | **模型请求** | 仅在用户发起对话时，向用户配置的模型服务发送请求                                    |
-| **更新检查** | 从本项目的 GitHub Release 检查更新，可关闭                                          |
+| **更新检查** | 从本项目的 GitHub Releases 检查更新，可关闭。官方最低版本不阻止 CE 启动             |
 | **反馈**     | 仅在用户主动点击反馈时打开外部地址；渠道可配置或关闭                                |
-| **强制升级** | 不执行远端强制升级检查                                                              |
 
 第三方组件与服务的隐私政策见 [NOTICE.md](../../NOTICE.md) 与
 [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)。详细的遥测说明见

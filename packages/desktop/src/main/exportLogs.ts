@@ -1,11 +1,13 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v4.0.0 (a4b44451, Apache-2.0) 并入结构化脱敏（脱敏核心已抽到
+// @zcode/shared 的 log-redaction.ts 供反馈归档复用；编码探测/流式 Transform/打包仍留在 main）。
 /* eslint-disable max-lines -- 导出日志流程涉及文件收集、脱敏与打包，集中维护便于排查与一致性 */
 import { constants, createReadStream, createWriteStream } from "node:fs";
 import {
   access,
-  copyFile,
   mkdir,
   mkdtemp,
   open,
+  readFile,
   readdir,
   realpath,
   rm,
@@ -16,6 +18,7 @@ import { homedir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { stripVTControlCharacters } from "node:util";
 import { ZipFile } from "yazl";
 
 import {
@@ -25,6 +28,17 @@ import {
   getExportLogStageDir as getDefaultExportLogStageDir,
   getFeedbackLogArchiveDir as getDefaultFeedbackLogArchiveDir,
 } from "@zcode/services/node";
+import {
+  createPrivateKeyRedactionState,
+  describeSkippedLogFiles,
+  isDiagnosticLogText,
+  isFormattedJsonDocumentText,
+  LOG_REDACTION_NOTICE_LINES,
+  type LogFileSkipReason,
+  redactLogTextContent,
+  sanitizeJsonDocumentText,
+  sanitizeSensitiveLogChunk,
+} from "@zcode/shared";
 import { createAboutSnapshot, formatAboutDetail, readBuildMetadata } from "./about.js";
 import { logger } from "./logger.js";
 
@@ -68,10 +82,12 @@ interface CreateLogArchiveArtifactsOptions {
   lookbackDays?: number;
 }
 
-interface LogArchiveSkippedFileEntry {
-  absolutePath: string;
-  archivePath: string;
-  error: string;
+class UnsupportedLogTextError extends Error {}
+
+function validatedLogText(decoded: string): string {
+  const text = stripVTControlCharacters(decoded);
+  if (!isDiagnosticLogText(text)) throw new UnsupportedLogTextError();
+  return text;
 }
 
 interface ExportLogsDependencies {
@@ -149,59 +165,8 @@ const SENSITIVE_CREDENTIAL_ARCHIVE_FILE_NAMES = new Set(["credentials.json", ".c
 const EXCLUDED_ARCHIVE_DIRECTORY_NAMES = new Set(["debug"]);
 const DEFAULT_LOG_EXPORT_LOOKBACK_DAYS = 3;
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
-const REDACTED_PLACEHOLDER = "***REDACTED***";
-// 敏感键名“族”：只要键名里包含这些子串就视为敏感（兜底通配），
-// 从而覆盖自定义命名（如 db_password、my_secret、x-conn-string 等）而不必逐个精确列举。
-// 注意：`token` / `auth` 等是宽松子串，配合下方白名单排除误伤项（如 input_tokens、author）。
-const SENSITIVE_KEY_SUBSTRING_PATTERN = [
-  "password",
-  "passwd",
-  "pwd",
-  "secret",
-  "token",
-  "credential",
-  "api(?:_|-)?key",
-  "access(?:_|-)?key",
-  "private(?:_|-)?key",
-  "auth",
-  "cookie",
-  "dsn",
-  "conn(?:ection)?(?:_|-)?str(?:ing)?",
-  "database(?:_|-)?url",
-  "db(?:_|-)?url",
-].join("|");
-const SENSITIVE_KEY_NAME_REGEX = new RegExp(`(?:${SENSITIVE_KEY_SUBSTRING_PATTERN})`, "i");
-// 白名单：命中敏感子串但实际并非密钥的常见键名，避免脱掉排障需要的上下文。
-// 不能把任意 "*_tokens" 都白名单化，否则 access_tokens/session_tokens 会被原样导出；
-// max_tokens/budget_tokens 是模型输出与思考预算，不是凭据，需保留用于判断 provider 请求是否撞限；
-// 因此这里只放行明确的 LLM token 计数/预算字段，以及 author/authority 这类含 "auth" 的普通词。
-const NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX =
-  /^(?:public(?:_|-)?key|keywords?|tokenizer|token(?:_|-)?count|(?:prompt|completion|total|input|output|cached|reasoning|max|budget|accepted(?:_|-)?prediction|rejected(?:_|-)?prediction|tool(?:_|-)?use(?:_|-)?prompt)(?:_|-)?tokens|author(?:s|ity|ed)?)$/i;
+const MAX_WHOLE_JSON_REDACTION_BYTES = 4 * 1024 * 1024;
 
-function isSensitiveKeyName(keyName: string): boolean {
-  if (NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX.test(keyName)) {
-    return false;
-  }
-  return SENSITIVE_KEY_NAME_REGEX.test(keyName);
-}
-
-// 以下正则先宽松捕获“键名 + 值”，再由 isSensitiveKeyName 决定是否脱敏，
-// 这样键名黑名单不再是硬编码列表，而是“敏感族 + 通配 + 白名单例外”。
-const JSON_STYLE_SENSITIVE_VALUE_REGEX =
-  /(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\r\n}\]]+)/g;
-const ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX =
-  /((?:^|\n)[ \t]*)([A-Za-z0-9_.-]+)([ \t]*=[ \t]*)([^\r\n#]+)/g;
-const HEADER_STYLE_SENSITIVE_VALUE_REGEX =
-  /((?:^|\n)[ \t]*)([A-Za-z0-9-]+)([ \t]*:[ \t]*)([^\r\n]+)/g;
-const BEARER_TOKEN_REGEX = /(Bearer\s+)([^\s"']+)/g;
-const QUERY_TOKEN_REGEX =
-  /([?&](?:key|api(?:_|-)?key|access(?:_|-)?token|refresh(?:_|-)?token|token|password|passwd|pwd|secret|client(?:_|-)?secret|auth(?:_|-)?token|session(?:_|-)?token)=)([^&#\s]+)/gi;
-// 按“值形态”脱敏：连接串 scheme://user:pass@host 里的凭据部分，
-// 不依赖键名即可覆盖 postgres/mysql/mongodb/redis/amqp 等数据库连接信息。保留 scheme 与 host 便于排障。
-// 用户名段允许为空以覆盖 redis://:password@host；口令段贪婪匹配到最后一个 @（host 段不含 @），
-// 这样口令里含裸 @（如 P@ssw0rd）也能整段脱敏，不残留片段。
-const CONNECTION_STRING_CREDENTIALS_REGEX =
-  /\b([a-z][a-z0-9+.-]*:\/\/)([^:/\s]*):([^/\s]+)@(?=[^@/\s])/gi;
 const TEXT_DETECTION_SAMPLE_BYTES = 64 * 1024;
 const EMPTY_BOM = Buffer.alloc(0);
 
@@ -213,71 +178,32 @@ interface TextFileEncodingInfo {
   bomBytes: Buffer;
 }
 
-interface TextDecodingScore {
-  preferredCharRatio: number;
-  invalidCharRatio: number;
-}
-
-function redactValue(rawValue: string): string {
-  const leadingSpaces = rawValue.match(/^\s*/)?.[0] ?? "";
-  const trailingSpaces = rawValue.match(/\s*$/)?.[0] ?? "";
-  const core = rawValue.trim();
-  const quote =
-    core.startsWith('"') && core.endsWith('"')
-      ? '"'
-      : core.startsWith("'") && core.endsWith("'")
-        ? "'"
-        : "";
-  const redacted = quote ? `${quote}${REDACTED_PLACEHOLDER}${quote}` : REDACTED_PLACEHOLDER;
-  return `${leadingSpaces}${redacted}${trailingSpaces}`;
-}
-
-function redactHeaderValue(rawValue: string): string {
-  const trimmed = rawValue.trim();
-  if (/^bearer\s+/i.test(trimmed)) {
-    return trimmed.replace(/^bearer\s+.+$/i, `Bearer ${REDACTED_PLACEHOLDER}`);
-  }
-  return REDACTED_PLACEHOLDER;
-}
-
-function redactConnectionStringCredentials(rawContent: string): string {
-  // postgres://admin:secret@host → postgres://***REDACTED***:***REDACTED***@host
-  return rawContent.replace(
-    CONNECTION_STRING_CREDENTIALS_REGEX,
-    (_match, scheme: string) => `${scheme}${REDACTED_PLACEHOLDER}:${REDACTED_PLACEHOLDER}@`,
+async function trySanitizeJsonDocumentFile(
+  sourcePath: string,
+  destinationPath: string,
+  encodingInfo: TextFileEncodingInfo,
+  sourceSize: number,
+): Promise<boolean> {
+  if (sourceSize > MAX_WHOLE_JSON_REDACTION_BYTES) return false;
+  const rawContent = await readFile(sourcePath);
+  const decodedContent = validatedLogText(
+    new TextDecoder(encodingInfo.encoding, { fatal: true }).decode(
+      rawContent.subarray(encodingInfo.bomLength),
+    ),
   );
-}
-
-function sanitizeSensitiveLogContent(rawContent: string): string {
-  // 导出日志不能按文件原样拷贝：会把用户配置和协议日志里的 token/apiKey 一并带出。
-  // 线上排障需要“保留文件结构和上下文”，但不应该泄露密钥本体；
-  // 这里在导出阶段统一对常见敏感值做脱敏，字段和日志行仍完整保留，支持继续定位问题。
-  // 键名不再是硬编码黑名单，而是“敏感键名族 + 子串通配 + 白名单例外”（isSensitiveKeyName），
-  // 并叠加按值形态的连接串脱敏，以覆盖数据库连接串等自定义命名的敏感信息。
-  return redactConnectionStringCredentials(rawContent)
-    .replace(
-      JSON_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, quote: string, keyName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(keyName)
-          ? `${quote}${keyName}${quote}${separator}${redactValue(rawValue)}`
-          : match,
-    )
-    .replace(
-      ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, prefix: string, keyName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(keyName)
-          ? `${prefix}${keyName}${separator}${redactValue(rawValue)}`
-          : match,
-    )
-    .replace(
-      HEADER_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, prefix: string, headerName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(headerName)
-          ? `${prefix}${headerName}${separator}${redactHeaderValue(rawValue)}`
-          : match,
-    )
-    .replace(BEARER_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`)
-    .replace(QUERY_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`);
+  // 单行就是完整 JSON 的文件交给按行结构脱敏，保持原有紧凑格式；这里只处理多行格式化 JSON。
+  // 判定条件与反馈归档共用同一份（isFormattedJsonDocumentText），两条入口不能各判断一套。
+  if (!isFormattedJsonDocumentText(decodedContent)) return false;
+  const sanitizedContent = sanitizeJsonDocumentText(decodedContent);
+  if (sanitizedContent === null) return false;
+  await writeFile(
+    destinationPath,
+    Buffer.concat([
+      encodingInfo.bomBytes,
+      encodeTextWithEncoding(sanitizedContent, encodingInfo.encoding),
+    ]),
+  );
+  return true;
 }
 
 function detectUtf16EncodingByNullPattern(sample: Buffer): SupportedTextEncoding | null {
@@ -327,119 +253,10 @@ function isLikelyAsciiTextByte(byteValue: number): boolean {
   );
 }
 
-function isPreferredTextCodePoint(codePoint: number): boolean {
-  if (codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d || codePoint === 0x20) {
-    return true;
-  }
-  if (codePoint >= 0x20 && codePoint <= 0x7e) {
-    return true;
-  }
-  if (codePoint >= 0x4e00 && codePoint <= 0x9fff) {
-    return true;
-  }
-  if (codePoint >= 0x3400 && codePoint <= 0x4dbf) {
-    return true;
-  }
-  if (codePoint >= 0x3000 && codePoint <= 0x303f) {
-    return true;
-  }
-  if (codePoint >= 0xff00 && codePoint <= 0xffef) {
-    return true;
-  }
-  if (codePoint >= 0x3040 && codePoint <= 0x30ff) {
-    return true;
-  }
-  if (codePoint >= 0xac00 && codePoint <= 0xd7af) {
-    return true;
-  }
-  return false;
-}
-
-function scoreDecodedTextForEncodingDetection(decodedText: string): TextDecodingScore {
-  let totalCodePointCount = 0;
-  let preferredCodePointCount = 0;
-  let invalidCodePointCount = 0;
-
-  for (const character of decodedText) {
-    totalCodePointCount += 1;
-    const codePoint = character.codePointAt(0) ?? 0;
-
-    if (
-      codePoint === 0xfffd ||
-      codePoint === 0 ||
-      codePoint === 0x7f ||
-      (codePoint >= 0xd800 && codePoint <= 0xdfff) ||
-      (codePoint <= 0x1f && codePoint !== 0x09 && codePoint !== 0x0a && codePoint !== 0x0d)
-    ) {
-      invalidCodePointCount += 1;
-      continue;
-    }
-    if (isPreferredTextCodePoint(codePoint)) {
-      preferredCodePointCount += 1;
-    }
-  }
-
-  const denominator = Math.max(totalCodePointCount, 1);
-  return {
-    preferredCharRatio: preferredCodePointCount / denominator,
-    invalidCharRatio: invalidCodePointCount / denominator,
-  };
-}
-
-function detectUtf16EncodingByDecodedTextScore(sample: Buffer): SupportedTextEncoding | null {
-  if (sample.length < 4) {
-    return null;
-  }
-
-  const normalizedSampleLength = sample.length - (sample.length % 2);
-  if (normalizedSampleLength < 4) {
-    return null;
-  }
-  const normalizedSample = sample.subarray(0, normalizedSampleLength);
-
-  const utf16LeScore = scoreDecodedTextForEncodingDetection(
-    new TextDecoder("utf-16le").decode(normalizedSample),
-  );
-  const utf16BeScore = scoreDecodedTextForEncodingDetection(
-    new TextDecoder("utf-16be").decode(normalizedSample),
-  );
-
-  const minimumPreferredCharRatio = 0.55;
-  const maximumInvalidCharRatio = 0.2;
-  const minimumPreferredCharRatioGap = 0.08;
-
-  const utf16LeQualified =
-    utf16LeScore.preferredCharRatio >= minimumPreferredCharRatio &&
-    utf16LeScore.invalidCharRatio <= maximumInvalidCharRatio;
-  const utf16BeQualified =
-    utf16BeScore.preferredCharRatio >= minimumPreferredCharRatio &&
-    utf16BeScore.invalidCharRatio <= maximumInvalidCharRatio;
-
-  if (utf16LeQualified && !utf16BeQualified) {
-    return "utf-16le";
-  }
-  if (utf16BeQualified && !utf16LeQualified) {
-    return "utf-16be";
-  }
-  if (!utf16LeQualified && !utf16BeQualified) {
-    return null;
-  }
-
-  const preferredRatioGap = Math.abs(
-    utf16LeScore.preferredCharRatio - utf16BeScore.preferredCharRatio,
-  );
-  if (preferredRatioGap >= minimumPreferredCharRatioGap) {
-    return utf16LeScore.preferredCharRatio > utf16BeScore.preferredCharRatio
-      ? "utf-16le"
-      : "utf-16be";
-  }
-
-  return utf16LeScore.invalidCharRatio <= utf16BeScore.invalidCharRatio ? "utf-16le" : "utf-16be";
-}
-
 function isValidUtf8Sample(sample: Buffer): boolean {
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(sample);
+    // 采样末尾可能正好劈开多字节字符；完整性由整份文件的严格解码保证。
+    new TextDecoder("utf-8", { fatal: true }).decode(sample, { stream: true });
     return true;
   } catch {
     return false;
@@ -536,23 +353,11 @@ function detectTextFileEncoding(sample: Buffer): TextFileEncodingInfo | null {
     return { encoding: "utf-8", bomLength: 0, bomBytes: EMPTY_BOM };
   }
 
-  // CJK 占比高的 UTF-16 无 BOM 文本，空字节比例可能很低，
-  // 仅靠 null-ratio 会被误判为“非文本”并走原样复制，导致敏感字段漏脱敏。
-  // 这里增加“ASCII-零字节对”兜底检测（例如 `OPENAI_API_KEY=\r\n`），覆盖真实日志中的混合文本场景。
+  // 无 BOM 的 UTF-16 需要可信的字节序信号。仅凭“解码后像汉字”猜测会把损坏的
+  // UTF-8 日志当成 UTF-16，导致字段名无法匹配，按原编码写回又恢复出明文。
   const utf16Encoding =
-    detectUtf16EncodingByAsciiPairPattern(sample) ??
-    detectUtf16EncodingByNullPattern(sample) ??
-    detectUtf16EncodingByDecodedTextScore(sample);
-  if (!utf16Encoding) {
-    // 无 BOM 且不含空字节的 UTF-16 文本，在纯 CJK 内容里经常出现。
-    // 这类样本 UTF-8 fatal decode 会失败；此时按 UTF-8 处理会产生乱码并漏掉敏感字段匹配。
-    // 兜底策略：UTF-8 合法则按 UTF-8，非法且无法识别成 UTF-16 时才视为二进制。
-    if (isValidUtf8Sample(sample)) {
-      return { encoding: "utf-8", bomLength: 0, bomBytes: EMPTY_BOM };
-    }
-    return null;
-  }
-  return { encoding: utf16Encoding, bomLength: 0, bomBytes: EMPTY_BOM };
+    detectUtf16EncodingByAsciiPairPattern(sample) ?? detectUtf16EncodingByNullPattern(sample);
+  return utf16Encoding ? { encoding: utf16Encoding, bomLength: 0, bomBytes: EMPTY_BOM } : null;
 }
 
 async function readFileSample(
@@ -605,7 +410,9 @@ function splitByCompleteLine(content: string): {
 }
 
 function createSensitiveContentSanitizerTransform(encoding: SupportedTextEncoding): Transform {
-  const decoder = new TextDecoder(encoding);
+  const decoder = new TextDecoder(encoding, { fatal: true });
+  // 私钥块状态跨 chunk 保留：一个块可能被 64 KB 的读块边界切开。
+  const privateKeyState = createPrivateKeyRedactionState();
   let pendingChunk = "";
 
   return new Transform({
@@ -621,7 +428,10 @@ function createSensitiveContentSanitizerTransform(encoding: SupportedTextEncodin
           callback();
           return;
         }
-        const sanitizedChunk = sanitizeSensitiveLogContent(completeChunk);
+        const sanitizedChunk = sanitizeSensitiveLogChunk(
+          validatedLogText(completeChunk),
+          privateKeyState,
+        );
         callback(null, encodeTextWithEncoding(sanitizedChunk, encoding));
       } catch (error) {
         callback(error as Error);
@@ -634,7 +444,10 @@ function createSensitiveContentSanitizerTransform(encoding: SupportedTextEncodin
           callback();
           return;
         }
-        const sanitizedChunk = sanitizeSensitiveLogContent(remainingContent);
+        const sanitizedChunk = sanitizeSensitiveLogChunk(
+          validatedLogText(remainingContent),
+          privateKeyState,
+        );
         callback(null, encodeTextWithEncoding(sanitizedChunk, encoding));
       } catch (error) {
         callback(error as Error);
@@ -802,23 +615,12 @@ async function filterRecentLogArchiveFiles(
 
 function createAboutContent(): string {
   const snapshot = createAboutSnapshot({ buildMetadata: readBuildMetadata() });
-  return formatAboutDetail(snapshot);
+  // “关于”窗口展示的主机名不应随用户分享的日志包一起外发。
+  return `${redactLogTextContent(formatAboutDetail(snapshot))}\n\n${LOG_REDACTION_NOTICE_LINES.join("\n")}\n`;
 }
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function logSkippedLogArchiveDirectory(
-  absolutePath: string,
-  archivePath: string,
-  error: unknown,
-): void {
-  logger.warn("[export-logs] 日志目录不可读，已在导出时自动跳过", {
-    absolutePath,
-    archivePath,
-    error: formatErrorMessage(error),
-  });
 }
 
 async function walkLogArchiveDirectory(
@@ -833,10 +635,10 @@ async function walkLogArchiveDirectory(
   }
   visitedDirs.add(resolvedDir);
 
-  const dirents = await readdir(absoluteDir, { withFileTypes: true }).catch((error: unknown) => {
+  const dirents = await readdir(absoluteDir, { withFileTypes: true }).catch(() => {
     // 用户目录下的日志来源可能包含被系统或第三方 CLI 限制权限的子目录。
     // 单个目录 scandir 失败时跳过该目录，避免一次 EACCES 把整个日志包导出中断。
-    logSkippedLogArchiveDirectory(absoluteDir, relativeDir, error);
+    logger.warn("[export-logs] 日志目录不可读，已在导出时跳过");
     return null;
   });
   if (!dirents) {
@@ -1007,36 +809,16 @@ async function createLogArchiveArtifacts(
 async function copyLogArchiveFilesToDirectory(
   outputPath: string,
   files: LogArchiveFileEntry[],
-): Promise<LogArchiveSkippedFileEntry[]> {
-  const skippedFiles: LogArchiveSkippedFileEntry[] = [];
+): Promise<Partial<Record<LogFileSkipReason, number>>> {
+  const skipped = { "read-failed": 0, "unsupported-text": 0 };
 
   for (const file of files) {
     const destinationPath = join(outputPath, ...file.archivePath.split("/"));
     await mkdir(dirname(destinationPath), { recursive: true });
 
-    const sourceStats = await stat(file.absolutePath).catch((error: unknown) => {
-      skippedFiles.push({
-        absolutePath: file.absolutePath,
-        archivePath: file.archivePath,
-        error: formatErrorMessage(error),
-      });
-      return null;
-    });
+    const sourceStats = await stat(file.absolutePath).catch(() => null);
     if (!sourceStats?.isFile()) {
-      continue;
-    }
-
-    const sourceReadable = await access(file.absolutePath, constants.R_OK)
-      .then(() => true)
-      .catch((error: unknown) => {
-        skippedFiles.push({
-          absolutePath: file.absolutePath,
-          archivePath: file.archivePath,
-          error: formatErrorMessage(error),
-        });
-        return false;
-      });
-    if (!sourceReadable) {
+      skipped["read-failed"]++;
       continue;
     }
 
@@ -1046,8 +828,17 @@ async function copyLogArchiveFilesToDirectory(
       const sourceSample = await readFileSample(file.absolutePath);
       const textEncodingInfo = detectTextFileEncoding(sourceSample);
       if (!textEncodingInfo) {
-        await copyFile(file.absolutePath, destinationPath);
-      } else {
+        skipped["unsupported-text"]++;
+        continue;
+      }
+      if (
+        !(await trySanitizeJsonDocumentFile(
+          file.absolutePath,
+          destinationPath,
+          textEncodingInfo,
+          sourceStats.size,
+        ))
+      ) {
         await sanitizeTextLogFileToDestination(
           file.absolutePath,
           destinationPath,
@@ -1055,6 +846,17 @@ async function copyLogArchiveFilesToDirectory(
         );
       }
     } catch (error) {
+      // 流末才发现坏字节时，目标可能已有前几块内容；必须先删除才能重新扫描暂存目录打包。
+      await rm(destinationPath, { force: true });
+      if (
+        error instanceof UnsupportedLogTextError ||
+        (error instanceof TypeError &&
+          "code" in error &&
+          error.code === "ERR_ENCODING_INVALID_ENCODED_DATA")
+      ) {
+        skipped["unsupported-text"]++;
+        continue;
+      }
       const sourceStatsAfterFailure = await stat(file.absolutePath).catch(() => null);
       const sourceReadableAfterFailure = sourceStatsAfterFailure?.isFile()
         ? await access(file.absolutePath, constants.R_OK)
@@ -1065,29 +867,14 @@ async function copyLogArchiveFilesToDirectory(
       // 软链目标也可能在这段窗口里失效。复制失败后再核一次源文件可读性；
       // 如果源头已经不可读，就把它当成坏文件跳过，避免单个 ENOENT/EACCES 让导出整体失败。
       if (!sourceReadableAfterFailure) {
-        skippedFiles.push({
-          absolutePath: file.absolutePath,
-          archivePath: file.archivePath,
-          error: formatErrorMessage(error),
-        });
+        skipped["read-failed"]++;
         continue;
       }
       throw error;
     }
   }
 
-  return skippedFiles;
-}
-
-function logSkippedLogArchiveFiles(skippedFiles: LogArchiveSkippedFileEntry[]): void {
-  if (skippedFiles.length === 0) {
-    return;
-  }
-
-  logger.warn("[export-logs] 检测到不可读日志文件，已在导出时自动跳过", {
-    skippedCount: skippedFiles.length,
-    skippedFiles: skippedFiles.slice(0, 10),
-  });
+  return skipped;
 }
 
 async function writeLogArchiveZip(
@@ -1128,10 +915,9 @@ async function writeLogArchiveDirectory(
   artifacts: LogArchiveArtifacts,
 ): Promise<void> {
   await mkdir(outputPath, { recursive: true });
-  const skippedFiles = await copyLogArchiveFilesToDirectory(outputPath, artifacts.files);
-  logSkippedLogArchiveFiles(skippedFiles);
-
-  await writeFile(join(outputPath, "about.txt"), artifacts.aboutContent, "utf-8");
+  const skipped = await copyLogArchiveFilesToDirectory(outputPath, artifacts.files);
+  const summary = describeSkippedLogFiles(skipped);
+  await writeFile(join(outputPath, "about.txt"), `${artifacts.aboutContent}${summary}\n`, "utf-8");
 }
 
 export async function createFeedbackLogArchiveFromExportLogs(

@@ -42,6 +42,7 @@ import type {
 } from "../types.js";
 import { supportsBashBackgroundLifecycle } from "./bash-background-lifecycle.js";
 import { isBashAutoBackgroundEligible } from "./bash-background-policy.js";
+import { prepareAdbCommand } from "./bash-adb-guard.js";
 import { resolveBashPermissionRulePolicy } from "./bash-command-permission-policy.js";
 import { decideBashCwdPolicy } from "./bash-cwd-policy.js";
 import { readStringProperty } from "./bash-metadata.js";
@@ -92,6 +93,11 @@ function resolveBashPermissionCapability(
     );
     if (match.status === "matched") return { userApprovalRule: match.ruleId };
   }
+  // Bash 会把 # 后的 CMD 命令当注释；异构 shell 不能用 Bash AST 证明整条命令只读。
+  // readOnly 结论会直接换成免审批放行，所以 CMD / legacy-shell 一律不认只读 —— 宁可变慢，
+  // 也不让 `dir # & del x` 这类命令借 Bash 文法混过审批门。
+  const dialect = context?.bashShellSelection?.dialect;
+  if (dialect === "cmd" || dialect === "legacy-shell") return undefined;
   if (!command || !isRuntimeReadOnlyBashCommand(command, context)) return undefined;
   return {
     destructive: false,
@@ -143,6 +149,15 @@ async function executeBashHandler(
   }
 
   const request = createExecutionRequest(parsed, context, timeoutPolicy);
+  // 工作区里的伪 adb 必须在启动 shell 之前被拒；放行时固定到已校验的 canonical 绝对路径。
+  if (request.command.mode === "shell") {
+    request.command.command = await prepareAdbCommand(
+      parsed.command,
+      context,
+      request.cwd ?? context.workspaceRoot,
+      context.bashShellSelection?.dialect ?? GUARDED_DEFAULT_DIALECT,
+    );
+  }
   const progressTiming: BashProgressTiming = {};
   const commandTelemetry = startBashCommandTelemetry(parsed, context);
   const runOptions = createExecutionRunOptions(context, progressTiming, commandTelemetry);

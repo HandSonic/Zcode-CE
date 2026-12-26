@@ -1,5 +1,6 @@
 /* oxlint-disable eslint(max-lines) -- v4 逐行 row 渲染分发集中收口（每种 row 一个 memo 叶子 + timelineMarker 分隔线），拆分会打散行类型对照。 */
 // Modified by ZCode: F2 提取: ConversationAssistantTextActions 增加 compactForRemoteControl prop 与 resolveTooltip 紧凑态行为(上游 compactForRemoteControl)。
+// Modified by ZCode: 行分发补 unreadable 占位（消费侧对齐上游 v3.18.2 逐行降级的 §4.4.9）：读不懂的行必须显形，不得静默跳过。
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -107,6 +108,7 @@ import {
   isConversationReasoningRowVisible,
   type ConversationRowRenderContext,
 } from "@/v4/conversationRowContext.js";
+import { ProviderToolCallRow } from "@/v4/ProviderToolCallRow.js";
 import { toolCallRowToLegacyNode } from "@/v4/toolCallRowAdapter.js";
 import { CodeCommentAttachmentChip } from "@/v4/composer/CodeCommentAttachmentChip.js";
 import {
@@ -119,16 +121,15 @@ import { ConversationSelectionReferenceChip } from "@/v4/composer/ConversationSe
 import { PptxElementReferenceChip } from "@/v4/composer/PptxElementReferenceChip.js";
 import { useOpenPptxElementReference } from "@/v4/composer/useOpenPptxElementReference.js";
 import { ConversationFileRewindDialog } from "@/v4/ConversationFileRewindDialog.js";
-import { ConversationUserInputBody } from "@/v4/ConversationUserInputBody.js";
-import { ConversationUserInputContent } from "@/v4/ConversationUserInputContent.js";
-import {
-  ConversationUserInputEpilogue,
-  splitUserInputEpilogue,
-} from "@/v4/ConversationUserInputEpilogue.js";
+import { splitUserInputEpilogue } from "@/v4/ConversationUserInputEpilogue.js";
+import { ConnectedBotGroupDeliveryAction } from "@/v4/BotGroupDeliveryAction.js";
+import { BotGroupSourceLabel } from "@/v4/BotGroupSourceLabel.js";
 import { ConversationHookDetailsAction } from "@/v4/ConversationHookDetailsAction.js";
+import { ConversationUserInputBubble } from "@/v4/ConversationUserInputBubble.js";
 import { formatModelChangeLabel } from "@/v4/composer/modelTriggerDisplay.js";
 import { formatMessageTimeLabel } from "@/v4/messageTimeLabel.js";
 import { parseConversationShareContext } from "@/lib/conversationShareContext.js";
+import { UnreadableRowBody } from "@/v4/conversationUnreadableRow.js";
 
 function RowShell({
   rowId,
@@ -1203,6 +1204,12 @@ const UserInputRowView = memo(function UserInputRowView({
 
   return (
     <RowShell rowId={row.rowId} className="group/user-row flex flex-col items-end">
+      {row.botGroupSource ? (
+        // 群来源原先插在材料与正文之间，割裂同一输入；统一放在材料之前（上游 3.16.2 形态）。
+        <div data-v4-user-input-source="true" className="mb-2 flex min-w-0 max-w-full">
+          <BotGroupSourceLabel source={row.botGroupSource} />
+        </div>
+      ) : null}
       {hasAttachmentArea ? (
         <div
           data-v4-user-input-attachments="true"
@@ -1264,21 +1271,14 @@ const UserInputRowView = memo(function UserInputRowView({
         // 附件和上下文引用只属于消息行，不属于气泡；否则仅附件消息会留下空气泡。
         // 同一 row 会渲染在主会话和 Subagent 侧栏，固定宽度会忽略实际宿主宽度。
         // 气泡保留 flex item 的自动宽度；宿主至少 624px 时再以 36rem 封顶并保留 48px 余量。
-        <div
-          data-v4-user-input-bubble="true"
-          className="flex max-w-full flex-col gap-2 rounded-xl rounded-tr-xs border border-border bg-surface px-4 py-3 text-ui-base text-foreground @min-[624px]/conversation:max-w-xl"
-        >
-          {hasVisibleText ? (
-            <ConversationUserInputBody contentText={visibleText} rowId={row.rowId}>
-              <ConversationUserInputContent
-                text={visibleText}
-                attachments={row.attachments}
-                contextAttachmentCount={countComposerPromptContexts(parsedPrompt)}
-              />
-            </ConversationUserInputBody>
-          ) : null}
-          {epilogue === undefined ? null : <ConversationUserInputEpilogue text={epilogue} />}
-        </div>
+        // 与群话题准备态共用 ConversationUserInputBubble（同一拆分，避免两套气泡样式漂移）。
+        <ConversationUserInputBubble
+          text={visibleText}
+          rowId={row.rowId}
+          attachments={row.attachments}
+          contextAttachmentCount={countComposerPromptContexts(parsedPrompt)}
+          epilogue={epilogue}
+        />
       ) : null}
       {status ? (
         <div
@@ -1317,6 +1317,8 @@ const UserInputRowView = memo(function UserInputRowView({
   );
 });
 
+const EMPTY_SOURCE_COMMAND_IDS: readonly string[] = [];
+
 export const ConversationAssistantTextActions = memo(function ConversationAssistantTextActions({
   rowId,
   entityId,
@@ -1326,6 +1328,7 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
   feedback = null,
   hookInvocations,
   turnId,
+  sourceCommandIds = EMPTY_SOURCE_COMMAND_IDS,
   onFork,
   onFeedbackChange,
   copyScope = "row",
@@ -1342,6 +1345,8 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
   feedback?: AssistantMessageFeedback | null;
   hookInvocations?: readonly HookInvocationRow[];
   turnId?: string;
+  /** 该轮对应的 CLI command id（header + 用户输入行）；群投递回执按它关联到本轮。 */
+  sourceCommandIds?: readonly string[];
   onFork?: (target: ConversationRowTarget) => void;
   onRetry?: (target: ConversationRowTarget) => void;
   onFeedbackChange?: AssistantFeedbackHandler;
@@ -1406,7 +1411,7 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
     }
   }, [entityId, onFork, rowId]);
   return (
-    <MessageActions className={cn(className)}>
+    <MessageActions className={cn(className, "has-[[data-bot-group-delivery]]:opacity-100")}>
       <CopyRowAction
         text={text}
         rowId={rowId}
@@ -1472,6 +1477,9 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
           时间是 row.createdAt 的只读派生展示，不新增 renderer 状态。 */}
       {timeLabel ? (
         <span className="select-none text-ui-sm text-foreground-subtlest">{timeLabel}</span>
+      ) : null}
+      {turnId ? (
+        <ConnectedBotGroupDeliveryAction turnId={turnId} sourceCommandIds={sourceCommandIds} />
       ) : null}
     </MessageActions>
   );
@@ -2151,6 +2159,14 @@ function ConversationRowViewImpl({
     case "timelineMarker":
       return <TimelineMarkerRowView row={row} context={context} />;
     case "toolCall":
+      // 服务端工具名不是本地工具身份；在 Todo 过滤和工作流、文件等操作分发前分流。
+      if (row.providerExecuted) {
+        return (
+          <RowShell rowId={row.rowId} className="py-0">
+            <ProviderToolCallRow row={row} />
+          </RowShell>
+        );
+      }
       // 只在 ToolCallBlock 内返回 null 会留下空 RowShell 和多余间距；
       // 在行分发处按同一工具身份规则裁剪，设置关闭时不产生任何 Todo DOM。
       if (
@@ -2164,7 +2180,18 @@ function ConversationRowViewImpl({
       return <SubagentRowView row={row} />;
     case "artifact":
       return <ArtifactRowView row={row} />;
+    case "unreadable":
+      // 逐行降级的占位行必须停在原 rowId 位置（静默跳过会让用户以为消息丢了）。
+      // 外壳保留行身份，正文只表达「读不懂这一行」；行高由固定文案决定（一行标题 + 一行原因提示），
+      // 虚拟列表按 render unit 估算、挂载后由 measureElement 回写真实高度（timelineRowHeightCache.ts），无需额外估计表。
+      return (
+        <RowShell rowId={row.rowId} className="px-4 py-1">
+          <UnreadableRowBody row={row} />
+        </RowShell>
+      );
     default:
+      // 兜底而非静默丢弃：真正读不懂的行由 display schema 降级成 unreadable 占位，
+      // 这里只兜住「类型与运行时数据不同步」的协议新增行，避免整轮渲染失败。
       return null;
   }
 }

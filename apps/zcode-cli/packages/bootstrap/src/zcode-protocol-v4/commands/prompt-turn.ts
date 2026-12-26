@@ -5,7 +5,6 @@
 // starting/active 状态都会继续挡住同一 session 的第二次 start。
 import { type TurnBackgroundAttribution, type TurnInputIntentMetadata } from "@zcode/contracts";
 import type { TurnAttachment } from "@zcode/core";
-import type { ZCodeAutomationBotDeliveryTarget } from "@zcode/shared";
 import type { SendInputOptions, SendInputResult } from "../../app/types.js";
 import { runWithSessionResidencyFinalization } from "../../zcode-protocol/session-residency.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "./types.js";
@@ -30,8 +29,6 @@ export interface StartPromptTurnParamsBase {
   // 置位后 admission 只能入队，canonical-intent-replay 据此验证落地结果。
   /** 当前输入必须保留为未来独立 turn，不能因 admission 瞬间转为空闲而直接启动。 */
   requireQueue?: boolean;
-  /** Bot 入站 turn 的稳定回推地址；仅在本 turn 内暴露给 CronCreate。 */
-  botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
 }
 
 export type StartPromptTurnParams = StartPromptTurnParamsBase & TurnBackgroundAttribution;
@@ -50,8 +47,9 @@ export class V4PromptRejectedError extends Error {
   readonly turnStartUncertain = false;
 
   constructor(
-    readonly reasonCode: "restoreWarning" | "activePrompt",
+    readonly reasonCode: "restoreWarning" | "activePrompt" | "modelUnavailable",
     message: string,
+    readonly admissionReason?: Extract<SendInputResult, { kind: "rejected" }>["reason"],
   ) {
     super(message);
     this.name = "V4PromptRejectedError";
@@ -59,22 +57,25 @@ export class V4PromptRejectedError extends Error {
 }
 
 /**
- * 入口只做模型/持久化前置校验，然后调用 app -> Core admission。Core 返回 started 时，
- * 后台生命周期等待 completion 清理 turn 归因和广播状态；RPC 本身立即返回 admission receipt。
+ * 只执行 prompt 的模型准入检查，不接纳输入、不修改 turn 生命周期。
+ *
+ * X2：模型不可用时必须在 ACK 之前拒绝，否则后台创建 Model 失败会静默丢掉输入，会话停在
+ * 「没反应」状态。单轮 execution Selection 不依赖常驻目录；独立排队输入仍需校验。
  */
-export async function startPromptTurn(
+export async function preflightPromptTurn(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
   params: StartPromptTurnParams,
-): Promise<PromptTurnStartResult> {
-  const usesExecutionSelection = params.modelExecution?.selectionScope === "execution";
-  if (!usesExecutionSelection && record.restoreWarning) {
+): Promise<void> {
+  const usesExecutionSelection =
+    params.modelExecution?.selectionScope === "execution" && !params.requireQueue;
+  if (usesExecutionSelection) return;
+  if (record.restoreWarning) {
     // app 重启后冷恢复可能跑在 provider registry 推送
     // 之前，record 创建时判「模型不可解析」挂上告警；registry 随后到达时 runtime
     // 早已可服务，但这个一次性标志没人回来清——发送被永久拒（用户只能手动切模型
     // 解锁）。闸前经宿主能力重评：已有可用目标则清除过期告警，随后仍由
     // ensureModelReady 校验当前选择；不能在这里兜底换模型或清空持久选择。
-    // 仍无可用模型/宿主不支持 → 维持拒绝。
     if (host.hasUsableRuntimeModelTarget?.(record) === true) {
       host.logger?.info?.("v4 restoreWarning cleared by model catalog recovery", {
         sessionId: record.app.sessionId,
@@ -83,19 +84,65 @@ export async function startPromptTurn(
       record.restoreWarning = undefined;
     }
   }
-  if (!usesExecutionSelection && record.restoreWarning) {
+  if (record.restoreWarning) {
     throw new V4PromptRejectedError("restoreWarning", record.restoreWarning.message);
   }
-  if (!usesExecutionSelection) {
-    await host.ensureModelReady?.(record);
+  await host.ensureModelReady?.(record);
+
+  const requestedSelection = params.intent?.modelSelection;
+  if (requestedSelection && typeof record.app.listModels === "function") {
+    const available = record.app
+      .listModels()
+      .some(
+        (model) =>
+          model.ref.providerId === requestedSelection.providerId &&
+          model.ref.modelId === requestedSelection.modelId,
+      );
+    if (!available) {
+      throw new V4PromptRejectedError(
+        "modelUnavailable",
+        "Provider Registry 中不存在 Model: " +
+          requestedSelection.providerId +
+          "/" +
+          requestedSelection.modelId,
+      );
+    }
   }
+}
+
+/**
+ * 入口先做模型准入，再调用 app -> Core admission；Core 返回 started 时后台生命周期等待
+ * completion 清理 turn 归因与广播状态，RPC 本身立即返回 admission receipt。
+ */
+export async function startPromptTurn(
+  host: V4CommandCoreHost,
+  record: V4SessionRecordView,
+  params: StartPromptTurnParams,
+): Promise<PromptTurnStartResult> {
+  await preflightPromptTurn(host, record, params);
+  return startPromptTurnAfterPreflight(host, record, params);
+}
+
+/** 仅消费本次预检的输入。切分支后再次查目录会在历史已被截断时拒绝同一次重发。 */
+export async function startPromptTurnAfterPreflight(
+  host: V4CommandCoreHost,
+  record: V4SessionRecordView,
+  params: StartPromptTurnParams,
+): Promise<PromptTurnStartResult> {
   if (record.persistence === "deferred") record.persistence = "immediate";
 
   const previousAutomationId = record.activeAutomationId;
   const previousOffPeakTaskId = record.activeOffPeakTaskId;
-  const previousBotDeliveryTarget = record.activeBotDeliveryTarget;
   const activeAutomationId = resolveTurnAutomationId(params);
   const activeOffPeakTaskId = resolveTurnOffPeakTaskId(params);
+  // 跨自动化边界的输入不可作为 guide 混入同一条回答。仅改变繁忙时的消费方式，
+  // 空闲时仍由 Core 立即启动；排队、提升都沿用本命令的实际归属。
+  const intent = params.intent;
+  if (intent && activeAutomationId) intent.automationId = activeAutomationId;
+  if (intent?.requestedDelivery === "guide" && (activeAutomationId || previousAutomationId)) {
+    intent.requestedDelivery = "queue";
+    intent.admittedDelivery = "queue";
+  }
   const turnToolDisallowlist = buildTurnToolDisallowlist(
     params,
     activeAutomationId,
@@ -106,7 +153,6 @@ export async function startPromptTurn(
     // 闲时派发轮同型标记，供 offpeak-port 在工具执行前拒绝递归 OffPeakCreate。
     record.activeOffPeakTaskId = activeOffPeakTaskId;
   }
-  record.activeBotDeliveryTarget = params.botDeliveryTarget;
 
   let admission: SendInputResult;
   try {
@@ -119,9 +165,7 @@ export async function startPromptTurn(
         // Bootstrap controller 曾经被当成 Core busy 真相，并由 projection watchdog
         // 清理它；现在 Core admission 自己持有 reservation，Stop 也直接调用 Core execution。
         delivery: "start_turn",
-        ...(params.intent?.requestedDelivery === "guide"
-          ? { queueDelivery: "guide" as const }
-          : {}),
+        ...(intent?.requestedDelivery === "guide" ? { queueDelivery: "guide" as const } : {}),
         ...(params.browserAmbientContext
           ? { browserAmbientContext: params.browserAmbientContext }
           : {}),
@@ -133,7 +177,7 @@ export async function startPromptTurn(
           offPeakTaskId: activeOffPeakTaskId,
           offPeakRunType: params.offPeakRunType,
         }),
-        intent: params.intent,
+        intent,
         ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
         ...(params.sharedContextRefs ? { sharedContextRefs: params.sharedContextRefs } : {}),
         ...(turnToolDisallowlist ? { toolDisallowlist: turnToolDisallowlist } : {}),
@@ -144,36 +188,22 @@ export async function startPromptTurn(
       },
     );
   } catch (error) {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
+    clearPromptRecordState(record, previousAutomationId, previousOffPeakTaskId);
     await host.afterLegacyStateMutation?.(record, "prompt_failed");
     throw error;
   }
 
   if (admission.kind === "rejected") {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
+    clearPromptRecordState(record, previousAutomationId, previousOffPeakTaskId);
     throw new V4PromptRejectedError(
       "activePrompt",
       `Core prompt admission rejected: ${admission.reason}`,
+      admission.reason,
     );
   }
 
   if (admission.kind === "queued") {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
+    clearPromptRecordState(record, previousAutomationId, previousOffPeakTaskId);
     return { admission, turnStarted: Promise.resolve() };
   }
 
@@ -189,12 +219,7 @@ export async function startPromptTurn(
         sessionId: record.app.sessionId,
       });
     } finally {
-      clearPromptRecordState(
-        record,
-        previousAutomationId,
-        previousOffPeakTaskId,
-        previousBotDeliveryTarget,
-      );
+      clearPromptRecordState(record, previousAutomationId, previousOffPeakTaskId);
       await host.afterLegacyStateMutation?.(record, mutationReason);
     }
   });
@@ -212,12 +237,10 @@ function clearPromptRecordState(
   record: V4SessionRecordView,
   previousAutomationId: string | undefined,
   previousOffPeakTaskId: string | undefined,
-  previousBotDeliveryTarget: V4SessionRecordView["activeBotDeliveryTarget"],
 ): void {
   record.activeAutomationId = previousAutomationId;
   // 闲时轮身份与 automation 同规则随 turn 还原，防止跨轮残留误拒 OffPeakCreate。
   record.activeOffPeakTaskId = previousOffPeakTaskId;
-  record.activeBotDeliveryTarget = previousBotDeliveryTarget;
 }
 
 function buildTurnToolDisallowlist(

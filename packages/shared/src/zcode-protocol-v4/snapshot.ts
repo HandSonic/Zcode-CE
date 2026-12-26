@@ -13,7 +13,7 @@ import {
   zcodeSessionContextCacheUsageSchema,
 } from "../zcode-protocol-legacy-types.js";
 import { timestampSchema } from "./core.js";
-import { conversationRowSchema } from "./rows.js";
+import { displayConversationRowSchema } from "./rows.js";
 import { toolCallDisplaySchema } from "./toolDisplay.js";
 
 import { workspaceHookReviewRequestPayloadSchema } from "./workspace-hook-review.js";
@@ -213,6 +213,8 @@ export const queueItemSchema = conversationInputIntentSchema.extend({
     state: z.enum(["queued", "reserved", "promoting"]),
   }),
   toolDisallowlist: z.array(z.string().min(1)).optional(),
+  /** 自动化以独立输入排队，提升时连同 sourceCommandId 一起恢复。 */
+  automationId: z.string().min(1).optional(),
 });
 export type QueueItem = z.infer<typeof queueItemSchema>;
 
@@ -451,8 +453,9 @@ export type PlanState = z.infer<typeof planStateSchema>;
 
 // ── Snapshot 总览 ──
 export const rowsWindowSchema = z.object({
-  // 尾部窗口，rowId 升序。
-  window: z.array(conversationRowSchema),
+  // 尾部窗口，rowId 升序。逐行降级：读不懂的行退化成 unreadable 占位行，不再让整帧被拒；
+  // totalCount/firstRowId 不受影响——降级只改变一行能否渲染，不改变它是否存在、排在哪里。
+  window: z.array(displayConversationRowSchema),
   // 当前全序行数（截断后会减小；仅用于滚动条估计）。
   totalCount: z.number(),
   // 全序第一行 rowId；window 首行等于它 ⇔ 已到顶（游标分页判定）。
@@ -468,6 +471,14 @@ export const workspaceHookAdmissionStateSchema = z.object({
   workspaceIdentity: z.string().optional(),
 });
 export type WorkspaceHookAdmissionSnapshotState = z.infer<typeof workspaceHookAdmissionStateSchema>;
+
+// 同一软门禁的工作区 MCP 声明：bundleDigest 只用于提示去重，逐条授权仍用各自的 declarationDigest。
+export const workspaceMcpAdmissionStateSchema = z.object({
+  pendingCount: z.number().int().nonnegative(),
+  bundleDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  workspaceIdentity: z.string().min(1).optional(),
+});
+export type WorkspaceMcpAdmissionSnapshotState = z.infer<typeof workspaceMcpAdmissionStateSchema>;
 
 export const conversationSnapshotSchema = z.object({
   protocolVersion: z.literal(1),
@@ -505,6 +516,8 @@ export const conversationSnapshotSchema = z.object({
   // 旧快照/旧发送端不携带此字段 → 解析得 null,不破坏兼容性(遵守冻结规则)。
   // pendingCount === 0 时投影层置 null(提示条消失)。
   workspaceHookAdmission: workspaceHookAdmissionStateSchema.nullable().default(null),
+  // 旧发送端可缺席；null 或缺席均表示没有待审核的 MCP 声明。
+  workspaceMcpAdmission: workspaceMcpAdmissionStateSchema.nullable().optional(),
   // （2026-09-12）：原 additive 字段 pluginUiSurfaces 已删除，插件面板 widgetState 只留在
   // 宿主 renderer 内存。
   // B 区

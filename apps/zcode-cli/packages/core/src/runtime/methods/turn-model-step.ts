@@ -1,4 +1,7 @@
 import { beginLocalTurnPreparation } from "@zcode/contracts";
+import type { ToolSearchExecutionContext } from "@zcode/contracts";
+import type { ToolCall } from "../../agent/turn-state.js";
+import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
 import {
   CompactTrigger,
   CoreErrorType,
@@ -13,16 +16,21 @@ import {
 } from "../deps.js";
 import type { MessageId, ModelNetworkStatusEvent, ModelToolContract } from "../deps.js";
 import {
+  buildAssistantEntries,
   createRuntimeAssistantEntry,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
+import { orderedAssistantHistoryBlocks } from "../helpers/assistant-history-blocks.js";
+import { commitProviderToolResults } from "./provider-tool-results.js";
 import {
+  createContentFilteredModelResultError,
   createModelContextExceededFinishError,
   createCompactRapidRefillError,
   objectKeys,
   projectExecutionErrorPayload,
   finalizeSuspiciousEmptyModelResult,
   isContextExceededFinishReason,
+  isContentFilteredEmptyModelResult,
   isSuspiciousEmptyModelResult,
   readRawFinishReason,
   throwIfTurnAborted,
@@ -44,6 +52,7 @@ import {
   persistCompletedAssistantStep,
   persistOutputTokenLimitErrorCarrier,
 } from "./turn-stop.js";
+import { persistTextBlockParts } from "./message-persistence.js";
 import { createStreamingToolCoordinator } from "./streaming-tool-coordinator.js";
 import { persistCancelledStreamSnapshot } from "./cancelled-stream-persistence.js";
 import {
@@ -96,6 +105,7 @@ export async function runModelBackedTurnStep(
     recordedMessages: RunModelTextRequestOptions["messages"];
     requestEntries: readonly RuntimeMessageEntry[];
     tools: ModelToolContract[];
+    toolSearch?: ToolSearchExecutionContext;
   },
 ): Promise<ModelStepResult> {
   const assistantMessageId = createMessageId();
@@ -141,6 +151,7 @@ async function runModelBackedTurnStepImpl(
     recordedMessages: RunModelTextRequestOptions["messages"];
     requestEntries: readonly RuntimeMessageEntry[];
     tools: ModelToolContract[];
+    toolSearch?: ToolSearchExecutionContext;
   },
   assistantMessageId: MessageId,
 ): Promise<ModelStepResult> {
@@ -209,6 +220,7 @@ async function runModelBackedTurnStepImpl(
   const streamingToolCoordinator = createStreamingToolCoordinator(this, state, {
     assistantMessageId,
     model,
+    toolSearch: options.toolSearch,
     traceContext: modelTraceContext,
   });
   const networkEventStartIndex = state.events.length;
@@ -258,6 +270,7 @@ async function runModelBackedTurnStepImpl(
       onStreamToolCall: (toolCall) => streamingToolCoordinator.accept(toolCall),
       streamRecovery: streamRecoveryRequest,
       tools: options.tools,
+      toolSearchEnabled: options.toolSearch?.mode === "native",
       traceContext: modelTraceContext,
     });
     throwIfTurnAborted(state.turnAbortSignal);
@@ -379,16 +392,32 @@ async function runModelBackedTurnStepImpl(
       if (latestStreamSnapshot.text.length > 0 || reasoning.length > 0) {
         // 取消时 durable snapshot 已经持久化，但成功路径的 live history commit
         // 和 historyRoundCount 不会执行，导致当前进程与 cold resume 的 provider history 不一致。
-        commitTurnRequestEntries(this, state.turnRequestState, [
-          createRuntimeAssistantEntry(
-            latestStreamSnapshot.text,
-            undefined,
-            reasoning,
-            state.model
-              ? { providerId: state.model.providerId, modelId: state.model.modelId }
-              : undefined,
-          ),
-        ]);
+        // 有序快照与冷恢复共用 buildAssistantEntries；本地工具仍不进入（已知差异）。
+        const blocks = orderedAssistantHistoryBlocks({
+          reasoning,
+          textBlocks: latestStreamSnapshot.textBlocks,
+        });
+        commitTurnRequestEntries(
+          this,
+          state.turnRequestState,
+          blocks
+            ? buildAssistantEntries({
+                blocks,
+                model: state.model
+                  ? { providerId: state.model.providerId, modelId: state.model.modelId }
+                  : undefined,
+              })
+            : [
+                createRuntimeAssistantEntry(
+                  latestStreamSnapshot.text,
+                  undefined,
+                  reasoning,
+                  state.model
+                    ? { providerId: state.model.providerId, modelId: state.model.modelId }
+                    : undefined,
+                ),
+              ],
+        );
         recordModelHistoryRound(state);
       }
     }
@@ -449,8 +478,12 @@ async function runModelBackedTurnStepImpl(
     this.messageHistory.setCacheHit(result.usage.cacheReadTokens);
   }
 
-  let toolCalls = this.extractToolCallsFromResult(result);
-  const providerToolCallCount = toolCalls.length;
+  const responseCalls = this.extractToolCallsFromResult(result);
+  const hasProviderCalls = responseCalls.some((call) => call.providerExecuted);
+  let toolCalls = hasProviderCalls
+    ? responseCalls.filter((call) => !call.providerExecuted)
+    : responseCalls;
+  if (hasProviderCalls) result.toolCalls = responseCalls;
   const localTerminalResponse = state.automationCreateLimitReached === true;
   if (state.automationCreateLimitReached && toolCalls.length > 0) {
     // 即使 provider 在 tools=[] 后仍幻觉出工具调用，也不能重新进入执行器；
@@ -466,6 +499,17 @@ async function runModelBackedTurnStepImpl(
   } else if (state.automationCreateLimitReached && state.modelResponse.trim().length === 0) {
     state.modelResponse = buildAutomationCreateLimitFallback(state.input);
   }
+  if (result.textBlocks && state.modelResponse !== result.text) {
+    // fallback 替换了模型文字：只保留一个 fallback 文字块，序号排在已有块之后，
+    // 写库与 live history 都读 result.textBlocks，两边保持一致。
+    result.textBlocks = [
+      {
+        type: "text",
+        text: state.modelResponse,
+        blockIndex: maxResultBlockIndex(result) + 1,
+      },
+    ];
+  }
   const usage = result.usage ?? {};
   const responseLength = state.modelResponse.length;
   const rawFinishReason = readRawFinishReason(result.providerMetadata);
@@ -477,7 +521,7 @@ async function runModelBackedTurnStepImpl(
         continuationCount: state.turnRequestState.outputTokenContinuationCount,
         finishReason: result.finishReason,
         rawFinishReason,
-        toolCallCount: providerToolCallCount,
+        toolCallCount: toolCalls.length,
       });
   this.logger?.info("Model response diagnostics", {
     ...traceContextToLogContext(modelTraceContext),
@@ -500,7 +544,7 @@ async function runModelBackedTurnStepImpl(
   if (
     !localTerminalResponse &&
     outputTokenContinuation === "none" &&
-    toolCalls.length === 0 &&
+    responseCalls.length === 0 &&
     isContextExceededFinishReason(result.finishReason, rawFinishReason)
   ) {
     // 超窗 provider 可能返回空内容和 zero usage；必须先识别 overflow，
@@ -524,8 +568,32 @@ async function runModelBackedTurnStepImpl(
   }
   if (
     !localTerminalResponse &&
+    isContentFilteredEmptyModelResult(
+      result.finishReason,
+      rawFinishReason,
+      responseLength,
+      responseCalls.length,
+    )
+  ) {
+    // 内容安全拦截不是可恢复的空回复：重发同一上下文会再被拦一次，必须快速报错（retryable:false）。
+    this.logger?.warn("Model output was blocked by provider content filter", {
+      ...traceContextToLogContext(modelTraceContext),
+      event: "model.response.content_filtered",
+      finishReason: result.finishReason,
+      module: "core.runtime",
+      rawFinishReason,
+      status: "completed",
+    });
+    throw createContentFilteredModelResultError({
+      finishReason: result.finishReason,
+      model: executionModelSelection,
+      rawFinishReason,
+    });
+  }
+  if (
+    !localTerminalResponse &&
     outputTokenContinuation === "none" &&
-    isSuspiciousEmptyModelResult(result.finishReason, responseLength, toolCalls.length, usage)
+    isSuspiciousEmptyModelResult(result.finishReason, responseLength, responseCalls.length, usage)
   ) {
     this.logger?.warn("Model returned an empty non-stop result", {
       ...traceContextToLogContext(modelTraceContext),
@@ -557,6 +625,7 @@ async function runModelBackedTurnStepImpl(
         messageID: assistantMessageId,
         type: "reasoning",
         text: reasoning.text,
+        ...(reasoning.blockIndex !== undefined ? { blockIndex: reasoning.blockIndex } : {}),
         metadata: reasoning.providerOptions,
         time: {
           start: modelStartedAt,
@@ -566,23 +635,26 @@ async function runModelBackedTurnStepImpl(
       modelTraceContext,
     );
   }
-  if (state.modelResponse.length > 0) {
-    await this.persistPart(
-      {
-        id: createPartId(),
-        sessionID: this.sessionId,
-        messageID: assistantMessageId,
-        type: "text",
-        text: state.modelResponse,
-        time: {
-          start: modelStartedAt,
-          end: Date.now(),
-        },
-      },
+  await persistTextBlockParts(
+    this,
+    {
+      messageId: assistantMessageId,
+      textBlocks: result.textBlocks,
+      text: state.modelResponse,
+      time: { start: modelStartedAt, end: Date.now() },
+    },
+    modelTraceContext,
+  );
+
+  if (hasProviderCalls) {
+    await commitProviderToolResults(
+      this,
+      state.events,
+      assistantMessageId,
       modelTraceContext,
+      result,
     );
   }
-
   const cacheHit =
     querySource === "main_turn" ? recordMainTurnCacheHitUsage(this, result.usage) : undefined;
   // subagent 的文件 checkpoint 已经持久化，但旧 gate 只允许 main_turn 把
@@ -642,7 +714,12 @@ async function runModelBackedTurnStepImpl(
     toolCallCount: toolCalls.length,
   });
 
-  const executableToolCalls = toolCalls.filter((toolCall) => !toolCall.providerExecuted);
+  // 包装调用在进入历史与执行之前解包：assistant tool_use 与 tool result 必须同为目标身份，
+  // 包装标记随调用进入 part metadata，只在模型协议出口还原外层调用。
+  const executableToolCalls: ToolCall[] = toolCalls.map(
+    (toolCall) =>
+      resolveDeferredToolCall<ToolCall>({ ...toolCall }, options.toolSearch, this.registry).call,
+  );
   const streamedToolResults = await streamingToolCoordinator.drain(executableToolCalls);
   if (outputTokenContinuation !== "none") {
     // 首次命中 output-limit 时，当前 request 可能带有一次性的 project-memory attachment；
@@ -722,6 +799,7 @@ async function runModelBackedTurnStepImpl(
     recordModelHistoryRound(state);
   }
   const toolStepResult = await executeToolCallsForModelStep.call(this, state, {
+    toolSearch: options.toolSearch,
     assistantCreatedAt,
     assistantMessageId,
     modelTraceContext,
@@ -730,6 +808,15 @@ async function runModelBackedTurnStepImpl(
     streamedToolResults,
   });
   return toolStepResult;
+}
+
+function maxResultBlockIndex(result: RuntimeModelTextResult): number {
+  const indices = [
+    ...(result.reasoning ?? []),
+    ...(result.textBlocks ?? []),
+    ...(result.toolCalls ?? []),
+  ].map((block) => block.blockIndex ?? -1);
+  return Math.max(-1, ...indices);
 }
 
 function buildAutomationCreateLimitFallback(input: string): string {

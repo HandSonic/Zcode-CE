@@ -36,17 +36,19 @@ export const SortableWorkspaceSidebarItem = memo(function SortableWorkspaceSideb
   runtimeState,
   persistedSessionCount,
   lastActivityAt,
+  displayNameOverride,
 }: {
   tab: WorkspaceTabState;
   isActiveWorkspace: boolean;
   isExpanded: boolean;
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
-  toggleWorkspaceExpanded: (workspacePath: string) => void;
+  toggleWorkspaceExpanded: (workspaceKey: string) => void;
   onSelectTask: (
     targetWorkspacePath: string,
     taskId: string,
     targetWorkspaceIdentity?: string,
+    expectedUnreadAt?: number,
   ) => void;
   onStartDraftInWorkspace: (targetWorkspacePath: string, targetWorkspaceIdentity?: string) => void;
   taskItems: ZCodeTaskMeta[];
@@ -70,6 +72,8 @@ export const SortableWorkspaceSidebarItem = memo(function SortableWorkspaceSideb
   runtimeState?: WorkspaceRuntimeState;
   persistedSessionCount?: number | null;
   lastActivityAt?: number | null;
+  /** B′ 展示名：透传给行组件，仅影响显示。 */
+  displayNameOverride?: string;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: tab.id,
@@ -140,6 +144,7 @@ export const SortableWorkspaceSidebarItem = memo(function SortableWorkspaceSideb
       runtimeState={runtimeState}
       persistedSessionCount={persistedSessionCount}
       lastActivityAt={lastActivityAt}
+      displayNameOverride={displayNameOverride}
     />
   );
 });

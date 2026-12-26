@@ -146,33 +146,55 @@ export class ChannelClient implements IChannelClient, IDisposable {
     });
   }
 
-  private requestEvent(channelName: string, name: string, arg?: any): Event<any> {
-    const id = this.lastRequestId++;
-    const emitter = new Emitter<any>({
-      onWillAddFirstListener: () => {
-        const doRequest = () => {
-          this.activeRequests.add(emitter);
-          this.sendRequest(RequestType.EventListen, id, channelName, name, arg);
-        };
+  private requestEvent(channelName: string, name: string, arg?: unknown): Event<unknown> {
+    // 读取并缓存 Event 不占用请求。末次退订或 EventError 后，同一 Event 下次订阅
+    // 必须分配新 ID 和处理器，否则会丢首帧，或把上一轮在途帧交给新监听者。
+    let emitter: Emitter<unknown> | undefined;
+    return (listener) => {
+      if (this.isDisposed) return Event.None(listener);
+      if (emitter) return emitter.event(listener);
 
-        if (this.state === State.Idle) {
-          doRequest();
-        } else {
-          this.whenInitialized().then(doRequest);
-        }
-      },
-      onDidRemoveLastListener: () => {
-        this.activeRequests.delete(emitter);
-        this.sendCancelOrDispose(RequestType.EventDispose, id);
-        this.handlers.delete(id);
-      },
-    });
+      const id = this.lastRequestId++;
+      let initializing: IDisposable | undefined;
+      const request = {
+        dispose: () => {
+          initializing?.dispose();
+          this.activeRequests.delete(request);
+          emitter = undefined;
+          current.dispose();
+          if (this.handlers.delete(id)) {
+            this.sendCancelOrDispose(RequestType.EventDispose, id);
+          }
+        },
+      };
+      const current = new Emitter<unknown>({ onDidRemoveLastListener: request.dispose });
+      emitter = current;
+      const subscription = current.event(listener);
+      this.activeRequests.add(request);
 
-    this.handlers.set(id, (response) => {
-      emitter.fire((response as { data: any }).data);
-    });
+      const start = () => {
+        // Initialize 同帧的其他回调也可能先行退订。
+        if (emitter !== current) return;
+        this.handlers.set(id, (response) => {
+          if (response.type === ResponseType.EventFire) {
+            current.fire(response.data);
+          } else if (response.type === ResponseType.EventError) {
+            // 服务端已拒绝本轮监听，无需再发 EventDispose。
+            this.handlers.delete(id);
+            request.dispose();
+            const error = new Error(response.data.message);
+            error.name = response.data.name;
+            if (response.data.stack) error.stack = response.data.stack.join("\n");
+            console.error(`RPC event subscription failed: ${channelName}.${name}`, error);
+          }
+        });
+        this.sendRequest(RequestType.EventListen, id, channelName, name, arg);
+      };
 
-    return emitter.event;
+      if (this.state === State.Idle) start();
+      else initializing = Event.once(this.onDidInitialize)(start);
+      return subscription;
+    };
   }
 
   private sendRequest(
@@ -207,9 +229,11 @@ export class ChannelClient implements IChannelClient, IDisposable {
   }
 
   private onBuffer(message: VSBuffer): void {
+    // 修复原因：同一 protocol 上还有反向 ChannelServer（host ↔ 远端 WebSocket 两端都是），对方发来的
+    // 请求也会到这里。原来先解码消息体再判断类型，每条请求都被完整解码两次，大请求（例如技能/插件
+    // 归档）白白多花一倍 CPU。修法：先读消息头，只解码属于本端的响应体。
     const reader = new BufferReader(message);
     const header = deserialize(reader);
-    const body = deserialize(reader);
     const type = header[0] as ResponseType;
 
     switch (type) {
@@ -219,11 +243,12 @@ export class ChannelClient implements IChannelClient, IDisposable {
       case ResponseType.PromiseSuccess:
       case ResponseType.PromiseError:
       case ResponseType.EventFire:
+      case ResponseType.EventError:
       case ResponseType.PromiseErrorObj:
         this.onResponse({
           type,
           id: header[1],
-          data: body,
+          data: deserialize(reader),
         } as IRawResponse);
         return;
     }

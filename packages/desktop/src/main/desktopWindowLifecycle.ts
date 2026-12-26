@@ -8,10 +8,11 @@ import type { HostInitMessage, WindowBootstrapOptions } from "./desktopHostProce
 import type { StartupWorkspaceWarmupTarget } from "./startupWorkspace.js";
 import { handleDarwinWindowCloseRequest } from "./desktopDarwinCloseBehavior.js";
 import {
-  parseWindowUnreadCount,
-  sumWindowUnreadCounts,
+  parseWindowUnreadTasks,
+  countDistinctUnreadTasks,
   syncAppUnreadBadge,
 } from "./unreadBadge.js";
+import { createUnreadOverlayIcon } from "./unreadOverlayIcon.js";
 import { attachDesktopWindowSizePersistence, type DesktopWindowSize } from "./desktopWindowSize.js";
 import {
   registerMainApplicationWindow,
@@ -117,14 +118,11 @@ export function createWindow(options: {
   }
 
   const wcId = win.webContents.id;
-  const browserWindowId = win.id;
   // 主窗口注册表：renderer heap 样本的信任边界据此判定发送方是否为主窗口
   // （见 processResourceRendererHeapSource.ingestRendererHeapSample）。
   registerMainApplicationWindow(wcId);
   let domReadyGeneration = 0;
   let cancelRuntimeProcessEnvWait: (() => void) | null = null;
-  // 遥测移除（P1）：ARMS Browser 加载性能 nudge（scheduleArmsBrowserPerfLoadNudge）已随
-  // armsBrowserPerfLoadNudge.ts 一并删除；它原来在这里无条件执行，删模块必须同步删调用。
   win.webContents.on("dom-ready", async () => {
     cancelRuntimeProcessEnvWait?.();
     cancelRuntimeProcessEnvWait = null;
@@ -189,7 +187,11 @@ export function createWindow(options: {
     }
 
     const spawnLocalHost = (runtimeProcessEnvPatch: Record<string, string>) => {
-      if (currentDomReadyGeneration !== domReadyGeneration || win.isDestroyed()) {
+      if (
+        options.forceQuitRef.current ||
+        currentDomReadyGeneration !== domReadyGeneration ||
+        win.isDestroyed()
+      ) {
         return;
       }
       const primaryWarmupTarget = options.agentWarmupTargets?.[0];
@@ -317,25 +319,32 @@ export function focusWorkspaceInExistingWindow(
   return { activated: false };
 }
 
-export function syncApplicationUnreadBadge(windowUnreadCountMap: Map<number, number>) {
+export function syncApplicationUnreadBadge(unreadTasksByWindow: Map<number, readonly string[]>) {
   syncAppUnreadBadge({
     platform: process.platform,
-    totalUnreadCount: sumWindowUnreadCounts(windowUnreadCountMap),
+    totalUnreadCount: countDistinctUnreadTasks(unreadTasksByWindow),
     setBadgeCount: (count) => {
       app.setBadgeCount(count);
+    },
+    setOverlayIcon: (count) => {
+      // Windows：overlay 是窗口级的，广播给所有窗口；0 即清除。
+      const icon = count > 0 ? createUnreadOverlayIcon() : null;
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.setOverlayIcon(icon, count > 0 ? `${count} unread` : "");
+      }
     },
   });
 }
 
-export function handleWindowUnreadCountSync(
+export function handleWindowUnreadTasksSync(
   win: BrowserWindow | null,
   payload: unknown,
-  windowUnreadCountMap: Map<number, number>,
+  unreadTasksByWindow: Map<number, readonly string[]>,
   logger: { warn: (...args: unknown[]) => void },
 ) {
-  const unreadCount = parseWindowUnreadCount(payload);
-  if (unreadCount == null) {
-    logger.warn("[sync-window-unread-count] invalid payload:", payload);
+  const taskKeys = parseWindowUnreadTasks(payload);
+  if (taskKeys == null) {
+    logger.warn("[sync-window-unread-tasks] invalid payload");
     return false;
   }
 
@@ -343,12 +352,12 @@ export function handleWindowUnreadCountSync(
     return false;
   }
 
-  if (unreadCount === 0) {
-    windowUnreadCountMap.delete(win.id);
+  if (taskKeys.length === 0) {
+    unreadTasksByWindow.delete(win.id);
   } else {
-    windowUnreadCountMap.set(win.id, unreadCount);
+    unreadTasksByWindow.set(win.id, taskKeys);
   }
-  syncApplicationUnreadBadge(windowUnreadCountMap);
+  syncApplicationUnreadBadge(unreadTasksByWindow);
   return true;
 }
 
@@ -374,7 +383,7 @@ export function handleDesktopWindowCloseRequest(options: {
   explicitQuitRequested?: boolean;
   closeToTray?: boolean;
   /**
-   * Linux 关闭驻留的托盘能力(spec:docs/development/151-linux-close-to-tray.md)。
+   * Linux 关闭驻留的托盘能力(spec:docs/development/linux-tray.md)。
    * GNOME 等无 StatusNotifierWatcher 的桌面托盘不渲染且不报错,必须在隐藏前显式确认能力;
    * 空值按不可用安全默认,走确认退出路径,避免窗口隐藏后失联。
    */

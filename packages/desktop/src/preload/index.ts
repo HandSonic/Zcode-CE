@@ -47,6 +47,7 @@ import type {
   Locale,
   OAuthStateRegistration,
   OpenInEditorOptions,
+  FileApplicationTarget,
   RemoteTarget,
   TaskNotificationPayload,
   RendererHeapSample,
@@ -63,6 +64,7 @@ import type {
   PrintPageToPdfResult,
   SSHConfigAliasOption,
   RemoteConnectionRuntimeLog,
+  RemoteDaemonStatusChangedEvent,
   WindowControlsOverlayMetrics,
   WindowControlsOverlayReadyPayload,
   CreateTempTextAttachmentRequest,
@@ -272,6 +274,9 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 打开系统目录选择框，返回选中路径或 null */
   selectDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke(PlatformChannels.SelectDirectory),
+  /** 打开系统目录选择框（多选），返回选中目录路径；取消时返回空数组 */
+  selectDirectories: (): Promise<string[]> =>
+    ipcRenderer.invoke(PlatformChannels.SelectDirectories),
   /** 打开系统文件选择框，返回选中文件路径或 null */
   selectFile: (): Promise<string | null> => ipcRenderer.invoke(PlatformChannels.SelectFile),
   /** 打开系统多文件选择框，返回选中文件路径；取消时返回空数组 */
@@ -310,14 +315,14 @@ contextBridge.exposeInMainWorld("zcode", {
   stopWebService: () => ipcRenderer.invoke(PlatformChannels.WebServiceStop),
   getWebServiceConnectionInfo: (): Promise<WebServiceConnectionInfoPayload | null> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceConnectionInfo),
-  /** 订阅探活结论变化（入口据此回显，不轮询），返回 disposer */
+  /** 订阅服务状态和连接面失效通知，返回 disposer。 */
   onWebServiceChanged: (callback: (status: WebServiceStatusPayload) => void) => {
     const handler = (_event: unknown, payload: unknown) =>
       callback(payload as WebServiceStatusPayload);
     ipcRenderer.on(PlatformChannels.WebServiceChanged, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.WebServiceChanged, handler);
   },
-  /** 读已连设备清单（连接面）。null = 不知道（服务没在跑/读失败），空数组 = 确定 0 台。 */
+  /** null = 服务没在跑或读取失败，空数组 = 确定没有活跃连接。 */
   getWebServiceConnections: (): Promise<RemoteControlConnectionsPayload | null> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceConnections),
   /** 断开连接：载荷恰好 { id } 或 { all: true } 之一（main 侧会再校验一次）。 */
@@ -325,7 +330,7 @@ contextBridge.exposeInMainWorld("zcode", {
     input: RemoteControlRevokeRequest,
   ): Promise<RemoteControlRevokeResult> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceRevokeConnection, input),
-  /** 轮换服务端令牌（桌面专属）：轮换后所有已连设备立即失效。 */
+  /** 轮换文件令牌，不会断开已有连接。 */
   rotateWebServiceToken: (): Promise<RemoteControlRotateTokenResult> =>
     ipcRenderer.invoke(PlatformChannels.WebServiceRotateToken),
   /** 订阅当前窗口内远程连接过程日志，返回 disposer */
@@ -334,6 +339,13 @@ contextBridge.exposeInMainWorld("zcode", {
       callback(payload as RemoteConnectionRuntimeLog);
     ipcRenderer.on(PlatformChannels.RemoteConnectionLog, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.RemoteConnectionLog, handler);
+  },
+  /** 订阅远端 daemon 连接状态变化，返回 disposer */
+  onRemoteDaemonStatusChanged: (callback: (event: RemoteDaemonStatusChangedEvent) => void) => {
+    const handler = (_event: unknown, payload: unknown) =>
+      callback(payload as RemoteDaemonStatusChangedEvent);
+    ipcRenderer.on(PlatformChannels.RemoteDaemonStatusChanged, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.RemoteDaemonStatusChanged, handler);
   },
   /** 订阅当前窗口内远程 session 关闭事件，返回 disposer */
   onRemoteSessionClosed: (callback: (event: RemoteSessionClosedEvent) => void) => {
@@ -348,10 +360,8 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程 */
   syncWindowTabs: (paths: string[]) => ipcRenderer.send(PlatformChannels.SyncWindowTabs, paths),
   /** 同步当前窗口里 Web 远程控制允许切换的 workspace */
-  /** 同步当前窗口里 Web 远程控制可展示的 task 快照 */
-  /** 同步当前窗口的未读 task 数到 main 进程 */
-  syncWindowUnreadCount: (count: number) =>
-    ipcRenderer.send(PlatformChannels.SyncWindowUnreadCount, count),
+  syncWindowUnreadTasks: (taskKeys: readonly string[]) =>
+    ipcRenderer.send(PlatformChannels.SyncWindowUnreadTasks, taskKeys),
   syncActiveTaskSession: (sessionId: string | null) =>
     ipcRenderer.send(PlatformChannels.SyncActiveTaskSession, sessionId),
   /** 同步需要 main 进程即时感知的应用设置 */
@@ -366,12 +376,6 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.on(PlatformChannels.FocusTab, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.FocusTab, handler);
   },
-  /** 注册 main 进程触发新建 tab 的回调，返回 disposer */
-  onNewTab: (callback: () => void): (() => void) => {
-    const handler = () => callback();
-    ipcRenderer.on(PlatformChannels.NewTab, handler);
-    return () => ipcRenderer.removeListener(PlatformChannels.NewTab, handler);
-  },
   /** 注册 main 进程请求关闭当前上下文的回调，返回 disposer */
   onCloseActiveContextRequest: (callback: () => void): (() => void) => {
     const handler = () => callback();
@@ -385,6 +389,17 @@ contextBridge.exposeInMainWorld("zcode", {
     return () => ipcRenderer.removeListener(PlatformChannels.OpenBrowserUrl, handler);
   },
   /** 注册 agent 首次 browser 命令建好受控 view 的回调（自动开 browser-use tab），返回 disposer */
+  /** guest 内发生下载（will-download）时通知 renderer，用于区分下载与导航失败 */
+  onBrowserViewDownloadStarted: (
+    callback: (payload: { webContentsId: number; urls: string[] }) => void,
+  ): (() => void) => {
+    const handler = (_event: unknown, payload: { webContentsId: number; urls: string[] }) =>
+      callback(payload);
+    ipcRenderer.on(PlatformChannels.BrowserViewDownloadStarted, handler);
+    return () => {
+      ipcRenderer.removeListener(PlatformChannels.BrowserViewDownloadStarted, handler);
+    };
+  },
   onBrowserViewReady: (
     callback: (payload: {
       workspaceKey: string;
@@ -777,6 +792,12 @@ contextBridge.exposeInMainWorld("zcode", {
   quitAndInstallUpdate: () => ipcRenderer.invoke(PlatformChannels.QuitAndInstallUpdate),
   /** 获取已安装的编辑器/终端列表（含图标） */
   getInstalledEditors: () => ipcRenderer.invoke(PlatformChannels.GetInstalledEditors),
+  /** 枚举本机文件关联应用（「打开方式」）；平台不支持时返回空数组 */
+  getFileApplications: (target: FileApplicationTarget) =>
+    ipcRenderer.invoke(PlatformChannels.GetFileApplications, target),
+  /** 用指定系统关联应用打开本机文件 */
+  openFileWithApplication: (applicationId: string, target: FileApplicationTarget) =>
+    ipcRenderer.invoke(PlatformChannels.OpenFileWithApplication, { applicationId, target }),
   getApplicationIcon: (request: string | ApplicationIconRequest) =>
     ipcRenderer.invoke(PlatformChannels.GetApplicationIcon, request),
   /** 用指定编辑器打开路径 */
@@ -789,6 +810,8 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 执行桌面窗口级命令 */
   executeDesktopCommand: (command: DesktopCommandId) =>
     ipcRenderer.invoke(PlatformChannels.ExecuteDesktopCommand, command),
+  changeDataBaseDir: (baseDir: string) =>
+    ipcRenderer.invoke(PlatformChannels.ChangeDataBaseDir, baseDir),
   /** 同步应用菜单语言 */
   setApplicationLocale: (locale: Locale) =>
     ipcRenderer.invoke(PlatformChannels.SetApplicationLocale, locale),

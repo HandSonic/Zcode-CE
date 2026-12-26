@@ -107,6 +107,9 @@ export * from "./markdown-artifact-images.js";
 export * from "./serviceAuthority.js";
 export * from "./server-remote.js";
 export * from "./workspace-registry.js";
+// 工作区附加目录（X16）：设置页写入、v4 createSession 下发的唯一来源。
+export * from "./workspaceAdditionalDirectories.js";
+export * from "./workspaceProjectView.js";
 
 export interface ICredentialStore {
   get(key: string): Promise<string | null>;
@@ -133,6 +136,7 @@ export {
   BROWSER_SCREENSHOT_SURFACE_PREPARE_TIMEOUT_MS,
   BROWSER_VIEW_RESTORE_BOOTSTRAP_URL,
   LOCAL_MEDIA_PREVIEW_SCHEME,
+  REMOTE_CONTROL_REVOKED_CLOSE_CODE,
   DesktopCommandIds,
   buildLocalMediaPreviewUrl,
   createOpenInEditorRemoteTarget,
@@ -141,6 +145,9 @@ export {
   type DesktopZoomState,
   type WindowControlsOverlayMetrics,
   type WindowControlsOverlayReadyPayload,
+  // 「打开方式」：系统关联应用的类型只走公开入口（preload / client / desktop main 都从这里取）。
+  type FileApplicationInfo,
+  type FileApplicationTarget,
 } from "./platform.js";
 // 遥测已全部移除（P1）：以下模块与其全部导出已删除 ——
 //   telemetry.ts（埋点载荷/脱敏上下文）、telemetryRedaction.ts（上报文本脱敏）、
@@ -203,6 +210,9 @@ export type {
   PostUpdateReleaseNotesPayload,
   RemoteConnectionRuntimeLog,
   RemoteSessionClosedEvent,
+  RemoteDaemonIdentity,
+  RemoteDaemonReconnectState,
+  RemoteDaemonStatusChangedEvent,
   RemoteServiceSession,
   WebServiceConnectionInfoPayload,
   WebServiceStatusErrorCode,
@@ -282,7 +292,6 @@ export * from "./usage-stats.js";
 export * from "./coding-plan-subscription.js";
 // 手动领取（周末/体验套餐）claim 平面协议类型：与购买链路分离，单独 barrel 导出。
 export * from "./manual-claim-plan.js";
-export * from "./forceUpdate.js";
 export * from "./intranetProbe.js";
 export * from "./intranetDefaults.js";
 export * from "./hooks.js";
@@ -301,6 +310,7 @@ export {
 } from "./subagent-markdown-selection.js";
 export * from "./memoryDiagnostics.js";
 export * from "./database-startup.js";
+export * from "./sqlite-migrations/index.js";
 export * from "./processResourceTelemetry.js";
 export * from "./execution-state.js";
 
@@ -323,4 +333,6 @@ export * from "./request-security-edition/verification-policy.js";
 export * from "./conversationSelection.js";
 export * from "./subagent-runtime-config.js";
 export * from "./subagent-profile.js";
+export * from "./toolSearch.js";
 export { redactFeedbackText } from "./feedbackPrivacy.js";
+export * from "./log-redaction.js";

@@ -12,7 +12,6 @@ import type {
   StableForkGoalBoundaryMetadata,
   TraceContext,
 } from "@zcode/contracts";
-import type { ZCodeAutomationBotDeliveryTarget } from "@zcode/shared";
 import type {
   CommandAck,
   CommandEnvelope,
@@ -76,8 +75,6 @@ export interface V4SessionRecordView {
   activeAutomationId?: string;
   /** 当前正在执行的闲时派发 turn；只在 turn 运行期间存在。 */
   activeOffPeakTaskId?: string;
-  /** 当前 Bot 入站 turn 的稳定回推地址；turn 结束后必须恢复。 */
-  activeBotDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
   /** 恢复失败告警：存在时拒绝新 turn（历史损坏不能静默续写）。 */
   restoreWarning?: { message: string; type: string };
   taskType?: SessionTaskType;
@@ -243,12 +240,12 @@ export interface V4CommandCoreHost {
    * 不依赖本钩子；旧广播机制收口时本钩子随之收口。
    */
   afterLegacyStateMutation?(record: V4SessionRecordView, reason: string): Promise<void>;
-  /**
-   * 会话关闭（deleteSession 的执行面：退订事件 → app.close → 注册表摘除 → gateway 清通道）。
-   * 过渡形态：会话注册表现归旧协议宿主，binder 内联实现（顺序对齐旧 closeSession op，
-   * 见 zcode-protocol/server-operations.ts）；v4 自持会话注册表后收编为原生实现。
-   */
-  closeSession?(sessionId: string): Promise<void>;
+  /** 与 session/close 共用归属和活动检查；只排除本次关闭命令自己的 in-flight pin。 */
+  closeSession?(
+    sessionId: string,
+    workspaceId: string | undefined,
+    commandId: string,
+  ): Promise<void>;
   /**
    * 会话记录创建（createSession 的执行面：record 建立/事件接线/模型 catalog 同步/
    * 失败清理，全部与旧协议宿主纠缠）。binder 实现调旧 createSession op；
@@ -256,6 +253,8 @@ export interface V4CommandCoreHost {
    * 语义决策（draft persistence / firstInput 提交）留在原生 handler，不进钩子。
    */
   createSessionRecord?(params: {
+    /** X16：会话附加目录，随 record/runtime 创建一次性生效。 */
+    additionalDirectories?: CommandPayloadMap["createSession"]["additionalDirectories"];
     workspaceId: string;
     mcpServers?: CommandPayloadMap["createSession"]["mcpServers"];
     /** host 判定的 Off-Peak 工具面门禁；缺省不注册工具。 */

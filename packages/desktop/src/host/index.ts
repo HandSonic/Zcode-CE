@@ -125,7 +125,6 @@ import { createHostUncaughtExceptionHandler } from "./hostUncaughtExceptionGuard
 import {
   recordCronRunOutcomeBestEffort,
   startManualClaimHeartbeat,
-  settleCronRunTerminalOutcome,
   settleManualDispatchFailureBestEffort,
 } from "./cronRunLifecycle.js";
 import {
@@ -138,14 +137,18 @@ import { scopeConversationShareServiceForAttachment } from "./conversationShareA
 import {
   createWindowRemoteConnectionRegistry,
   type WindowRemoteConnectionCloseEvent,
+  type WindowRemoteConnectionConnectRequest,
   type WindowRemoteConnectionHandle,
 } from "./windowRemoteConnectionRegistry.js";
 import { createWindowHostControllerRuntime } from "./windowHostControllerService.js";
 import { resolveAutomationSubmissionModelSelection } from "./automationModelSelection.js";
 import { createRemoteConnectionProgressContext } from "@zcode/server/remote/remoteConnectionProgressContext.js";
 import { startHostMemoryDiagnosticsLog } from "./hostMemoryDiagnosticsLog.js";
+import { createRemoteDaemonReconnectController } from "./remoteDaemonReconnectController.js";
 type RemoteBackendHostConnection = RemoteConnection & {
   backend: IRemoteBackend;
+  /** daemon 传输的身份快照：重连状态机用它判断「同一 daemon」还是「重启过」。 */
+  daemonIdentity?: { serverId: string; generation?: number; pid?: number; coreLogPath?: string };
 };
 type HostRemoteConnection = RemoteBackendHostConnection;
 interface HostRemoteConnectionCapabilities {
@@ -192,6 +195,48 @@ interface PendingFeedbackLogArchiveRequest {
 interface PendingLocalMediaPreviewPathAuthorization {
   resolve: (path: string) => void;
   reject: (error: Error) => void;
+}
+
+/** daemon re-attach：host 请求 main 重新挂 renderer 端口，等待回执。 */
+const pendingDaemonReattachRequests = new Map<
+  string,
+  (result: { ok: boolean; error?: string }) => void
+>();
+const DAEMON_REATTACH_TIMEOUT_MS = 20_000;
+
+function requestDaemonReattach(
+  remoteSessionId: string,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!parentPort) {
+    return Promise.resolve({ ok: false, error: "parentPort unavailable" });
+  }
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const finish = (result: { ok: boolean; error?: string }) => {
+      pendingDaemonReattachRequests.delete(requestId);
+      signal.removeEventListener("abort", cancel);
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const cancel = () => finish({ ok: false, error: "远程连接已取消" });
+    const timer = setTimeout(
+      () => finish({ ok: false, error: "re-attach 超时" }),
+      DAEMON_REATTACH_TIMEOUT_MS,
+    );
+    timer.unref?.();
+    signal.addEventListener("abort", cancel, { once: true });
+    pendingDaemonReattachRequests.set(requestId, finish);
+    try {
+      parentPort!.postMessage({
+        type: HostResponseTypes.RemoteDaemonReattachRequest,
+        requestId,
+        remoteSessionId,
+      });
+    } catch (error) {
+      finish({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
 }
 
 const pendingFeedbackLogArchiveRequests = new Map<string, PendingFeedbackLogArchiveRequest>();
@@ -743,19 +788,9 @@ function cronRunSubscriptionKey(taskId: string, traceId: TraceId): string {
   return `${taskId}\u0000${traceId}`;
 }
 
-function parseCronRunScheduledAt(runId: string, automationId: string): number | null {
-  const prefix = `${automationId}:`;
-  if (!runId.startsWith(prefix)) return null;
-  const value = Number(runId.slice(prefix.length).split(":")[0]);
-  return Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
 function markCronRunOutcome(params: {
   runId: string;
   automationId: string;
-  workspaceKey: string;
-  scheduledAt: number | null;
-  trigger: "schedule" | "manual";
   outcome: ZCodeAutomationRunOutcome;
   error?: string;
 }): void {
@@ -819,8 +854,6 @@ function trackCronRunOutcome(params: {
   workspaceIdentity?: string;
   runId: string;
   automationId: string;
-  workspaceKey: string;
-  scheduledAt: number | null;
   trigger: "schedule" | "manual";
 }): void {
   const key = cronRunSubscriptionKey(params.taskId, params.traceId);
@@ -829,13 +862,7 @@ function trackCronRunOutcome(params: {
   const disposable = params.zcodeTaskService.onDynamicTaskTerminalOutcome(params.taskId)(
     (result) => {
       if (result.inputId !== params.traceId) return;
-      void settleCronRunTerminalOutcome({
-        ...params,
-        outcome: result.outcome,
-        error: result.error,
-        repo: cronAutomationRepo,
-        logWarn: (message, error) => logger.warn(message, error),
-      });
+      markCronRunOutcome({ ...params, outcome: result.outcome, error: result.error });
       // 定时任务在后台完成后统一置为未读，真正打开 task 时再由导航链路清除。
       void params.zcodeTaskService.setTaskUnread({
         taskId: params.taskId,
@@ -881,27 +908,30 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
   }
   // 长期配置是原意图；首次派发在目标 Host 解析后固定。已有 run 必须直接复用，
   // 不能因账号变化或本次 Registry 读取失败重新解释历史执行选择。
+  const workspaceKey = resolveWorkspaceKey(request);
   const existingRun = await cronAutomationRepo.getRun(request.runId);
+  if (
+    !existingRun ||
+    existingRun.automationId !== request.automationId ||
+    existingRun.workspaceKey !== workspaceKey ||
+    existingRun.dispatchStatus !== "claimed"
+  ) {
+    throw new Error("Automation 运行不存在或已结算");
+  }
   const resolvedSubmissionModelSelection = await resolveAutomationSubmissionModelSelection({
     selection: request.modelSelection,
-    fixedSelection: existingRun?.modelSelection,
+    fixedSelection: existingRun.modelSelection,
     modelSelectionService,
     // Repo 已在读取前完成离线导入；不再为迁移绕行 Agent/账号服务。
     // 未迁入或损坏的新值仍由此入口明确拒绝，不能当成跟随 Workspace。
     readSelection: () =>
-      cronAutomationRepo.getModelSelectionForDispatch(
-        request.automationId,
-        resolveWorkspaceKey(request),
-      ),
+      cronAutomationRepo.getModelSelectionForDispatch(request.automationId, workspaceKey),
   });
   const submissionModelSelection = await cronAutomationRepo.fixRunModelSelection(
     request.runId,
     resolvedSubmissionModelSelection,
   );
   let trackedKey: string | null = null;
-  const workspaceKey = resolveWorkspaceKey(request);
-  const trigger = request.runId.includes(":manual:") ? "manual" : "schedule";
-  const scheduledAt = parseCronRunScheduledAt(request.runId, request.automationId);
   try {
     const task = request.targetTaskId
       ? { taskId: request.targetTaskId }
@@ -936,6 +966,10 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
         mode: request.mode,
       });
     }
+    // 恢复会话和配置模型期间可能已删除任务。已接纳的输入不撤销，但不能再提交删除前的快照。
+    if (!(await cronAutomationRepo.get(request.automationId, workspaceKey))) {
+      throw new Error("Automation 已删除或不属于当前工作区");
+    }
     trackedKey = cronRunSubscriptionKey(task.taskId, promptTraceId);
     trackCronRunOutcome({
       zcodeTaskService,
@@ -945,9 +979,7 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
       workspaceIdentity: request.workspaceIdentity,
       runId: request.runId,
       automationId: request.automationId,
-      workspaceKey,
-      scheduledAt,
-      trigger,
+      trigger: existingRun.trigger,
     });
     await zcodeTaskService.sendPrompt({
       taskId: task.taskId,
@@ -964,9 +996,6 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
     markCronRunOutcome({
       runId: request.runId,
       automationId: request.automationId,
-      workspaceKey,
-      scheduledAt,
-      trigger,
       outcome: "failed",
       error: error instanceof Error ? error.message : String(error),
     });
@@ -1002,9 +1031,6 @@ async function dispatchManualAutomationRun(params: {
       repo: cronAutomationRepo,
       automationId: params.automation.automationId,
       runId: params.run.runId,
-      workspaceKey: params.automation.workspaceKey,
-      scheduledAt: params.run.scheduledAt ?? null,
-      trigger: "manual",
       dispatchError: error,
       logWarn: (message, releaseError) => logger.warn(message, releaseError),
     });
@@ -1012,10 +1038,10 @@ async function dispatchManualAutomationRun(params: {
   }
 
   try {
-    await cronAutomationRepo.markManualRunDispatched({
+    await cronAutomationRepo.settleManualDispatch({
       runId: params.run.runId,
       sessionId: result.sessionId,
-      dispatchedAt: Date.now(),
+      now: Date.now(),
     });
   } catch (error) {
     // prompt 已经 accepted/queued，台账和累计次数回写失败不能伪装成派发失败并提前释放锁；
@@ -1047,48 +1073,10 @@ const hostMemoryDiagnosticsLog = startHostMemoryDiagnosticsLog({
 
 const runtimeProcessLifecycleReporter = {
   onSpawn(event) {
-    if (!parentPort) {
-      return;
-    }
-
-    parentPort.postMessage({
-      type: HostResponseTypes.AgentProcessSpawned,
-      ...event,
-    });
-  },
-  onReady(event) {
-    if (!parentPort) {
-      return;
-    }
-
-    parentPort.postMessage({
-      type: HostResponseTypes.AgentProcessReady,
-      ...event,
-    });
+    parentPort?.postMessage({ type: HostResponseTypes.AgentProcessSpawned, ...event });
   },
   onExit(event) {
-    if (!parentPort) {
-      return;
-    }
-
-    parentPort.postMessage({
-      type: HostResponseTypes.AgentProcessExited,
-      ...event,
-      signal: event.signal ?? null,
-    });
-  },
-  onError(event) {
-    if (!parentPort) {
-      return;
-    }
-
-    parentPort.postMessage({
-      type: HostResponseTypes.AgentProcessError,
-      ...event,
-    });
-  },
-  onException(event) {
-    parentPort?.postMessage({ type: HostResponseTypes.AgentProcessException, ...event });
+    parentPort?.postMessage({ type: HostResponseTypes.AgentProcessExited, ...event });
   },
 } satisfies NonNullable<Parameters<typeof createLocalServices>[0]>["processLifecycleReporter"];
 
@@ -1578,6 +1566,7 @@ console.error = (...args: unknown[]) => {
 let databaseStartup: ReturnType<typeof createHostDatabaseStartup> | undefined;
 const pendingStartupAttachments = new Map<string, () => void>();
 let activeServices: ServiceCollection | null = null;
+let stopSettingsWrites: (() => Promise<void>) | undefined;
 let activeHostApiNetworkTransport: HostApiNetworkTransport | null = null;
 // 资源管理器采样只在 main 请求时执行一次，Host 不维护任何周期定时器。
 const hostResourceUsageResponder = createHostResourceUsageResponder({
@@ -1623,11 +1612,9 @@ async function disposeHostRemoteConnection(connection: HostRemoteConnection): Pr
   await connection.disposeAndWait({ timeoutMs: 5_000 });
 }
 
-async function createWindowRemoteConnectionHandle(params: {
-  target: RemoteTarget;
-  remoteAssets: RemoteAssetDirs;
-  signal: AbortSignal;
-}): Promise<WindowRemoteConnectionHandle<ServiceCollection, HostRemoteConnectionCapabilities>> {
+async function createWindowRemoteConnectionHandle(
+  params: WindowRemoteConnectionConnectRequest,
+): Promise<WindowRemoteConnectionHandle<ServiceCollection, HostRemoteConnectionCapabilities>> {
   if (!activeServices) throw new Error("Local Host services are not initialized.");
   const clientConfigService = activeServices.get(IClientConfigService);
   if (params.signal.aborted) {
@@ -1646,7 +1633,8 @@ async function createWindowRemoteConnectionHandle(params: {
     await resolveDesktopRemoteRuntimeNetwork(params.target),
     (exitCode) => notifyClose({ exitCode, signal: null }),
     params.target.kind === "ssh" ? "caller-serialized" : "remote",
-    params.target.kind === "ssh" ? params.signal : undefined,
+    params,
+    buildHandle,
   );
 
   if (params.signal.aborted) {
@@ -1673,67 +1661,72 @@ async function createWindowRemoteConnectionHandle(params: {
         logger.warn("remote prompt attachment janitor failed", error),
     },
   );
-  const services = createRemoteWorkspaceServiceCollection({
-    clientConfigService,
-    connectionServices: backendConnection.services,
-    sourceServices: activeServices ?? undefined,
-    parentPort,
-    createRemotePromptAttachmentSessionService: (service) =>
-      createRemotePromptAttachmentSessionService(service, {
-        materializePromptAttachments,
-      }),
-    createRemotePromptAttachmentTaskService: (service) =>
-      createRemotePromptAttachmentTaskService(service, {
-        materializePromptAttachments,
-      }),
-    createReportingRemoteZCodeTaskService: (service) =>
-      createReportingRemoteZCodeTaskService(service, {
-        taskRealtimePort: activeSessionRealtimePort ?? undefined,
-      }),
-    promptAttachmentTransferService,
-    runtimePreferencesBridge: {
-      onError: (error: unknown) => logger.warn("remote runtime preferences bridge failed", error),
-    },
-  });
-
-  let disposed = false;
-  const remoteMediaPreviewFactory = !remoteMediaRangePreviewEnabled
-    ? undefined
-    : (scope: Extract<WindowHostAttachmentScope, { kind: "remote" }>) =>
-        createRemoteMediaPreviewProxy({
-          fileService: services.get(IFileService),
-          logger: {
-            debug: (message, metadata) => {
-              if (process.env.NODE_ENV !== "production") logger.info(message, metadata);
+  // 建 ServiceCollection 抽成函数：daemon 重连后要用新连接重建一份（re-attach 的核心）。
+  const buildServices = (connectionServices: RemoteConnection["services"]) =>
+    createRemoteWorkspaceServiceCollection({
+      clientConfigService,
+      connectionServices,
+      sourceServices: activeServices ?? undefined,
+      parentPort,
+      createRemotePromptAttachmentSessionService: (service) =>
+        createRemotePromptAttachmentSessionService(service, {
+          materializePromptAttachments,
+        }),
+      createRemotePromptAttachmentTaskService: (service) =>
+        createRemotePromptAttachmentTaskService(service, {
+          materializePromptAttachments,
+        }),
+      createReportingRemoteZCodeTaskService: (service) =>
+        createReportingRemoteZCodeTaskService(service, {
+          taskRealtimePort: activeSessionRealtimePort ?? undefined,
+        }),
+      promptAttachmentTransferService,
+      runtimePreferencesBridge: {
+        onError: (error: unknown) => logger.warn("remote runtime preferences bridge failed", error),
+      },
+    });
+  // 旧 handle 退役时只能释放自己的 services 和 WS；上传、预览与关闭监听也要随新连接换代。
+  function buildHandle(
+    current: RemoteConnection,
+  ): WindowRemoteConnectionHandle<ServiceCollection, HostRemoteConnectionCapabilities> {
+    const services = buildServices(current.services);
+    let disposed = false;
+    const remoteMediaPreviewFactory = !remoteMediaRangePreviewEnabled
+      ? undefined
+      : (scope: Extract<WindowHostAttachmentScope, { kind: "remote" }>) =>
+          createRemoteMediaPreviewProxy({
+            fileService: services.get(IFileService),
+            logger: {
+              debug: (message, metadata) => {
+                if (process.env.NODE_ENV !== "production") logger.info(message, metadata);
+              },
+              warn: (message, metadata) => logger.warn(message, metadata),
             },
-            warn: (message, metadata) => logger.warn(message, metadata),
-          },
-          scope,
-          requestLimiter: hostRemoteMediaRequestLimiter,
-        });
-  return {
-    services,
-    capabilities:
-      "backend" in connection
-        ? {
-            browserRecordingUploader: connection.backend,
-            ...(remoteMediaPreviewFactory ? { remoteMediaPreviewFactory } : {}),
-          }
-        : {},
-    onDidClose(listener) {
-      closeListeners.add(listener);
-      return { dispose: () => closeListeners.delete(listener) };
-    },
-    async dispose() {
-      if (disposed) {
-        return;
-      }
-      disposed = true;
-      closeListeners.clear();
-      await disposeServiceResourcesAndWait(services);
-      await disposeHostRemoteConnection(connection);
-    },
-  };
+            scope,
+            requestLimiter: hostRemoteMediaRequestLimiter,
+          });
+    return {
+      services,
+      capabilities: {
+        browserRecordingUploader: connection.backend,
+        ...(remoteMediaPreviewFactory ? { remoteMediaPreviewFactory } : {}),
+      },
+      onDidClose(listener) {
+        closeListeners.add(listener);
+        return { dispose: () => closeListeners.delete(listener) };
+      },
+      async dispose() {
+        if (disposed) return;
+        disposed = true;
+        try {
+          await disposeServiceResourcesAndWait(services);
+        } finally {
+          await current.disposeAndWait({ timeoutMs: 5_000 });
+        }
+      },
+    };
+  }
+  return buildHandle(connection);
 }
 
 const windowRemoteConnectionRegistry = createWindowRemoteConnectionRegistry<
@@ -2141,6 +2134,7 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
       ],
       {
         phaseTimeoutMs: 5_000,
+        stopWritesForShutdown: stopSettingsWrites,
         log: (message, details) => logger.warn(message, details),
       },
     );
@@ -2643,6 +2637,14 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     return;
   }
 
+  if (msg.type === HostMessageTypes.RemoteDaemonReattachResult) {
+    const settle = pendingDaemonReattachRequests.get(msg.requestId);
+    if (settle) {
+      pendingDaemonReattachRequests.delete(msg.requestId);
+      settle({ ok: msg.ok, ...(msg.error ? { error: msg.error } : {}) });
+    }
+    return;
+  }
   if (msg.type === HostMessageTypes.DisposeRemoteWorkspaceSession) {
     const disposedSession = windowRemoteConnectionRegistry.getSession(msg.remoteSessionId);
     windowHostAttachmentRegistry.detachRemoteSessionAttachments(msg.remoteSessionId);
@@ -2768,8 +2770,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
         activeSessionRealtimePort = createTaskRealtimeBridgeForHostInit(msg, parentPort);
         // 旧 Team 补组织必须与网络代理读取共用同一个 Setting 实例及写队列。
         // 只注入 service 会跳过默认装配分支，导致缺组织的升级用户永远无法恢复连接。
-        const { service: settingService, prepareLegacyAccountConnections } =
-          createSettingServiceWithMigrations();
+        const settingsOwner = createSettingServiceWithMigrations();
+        const { service: settingService, prepareLegacyAccountConnections } = settingsOwner;
+        stopSettingsWrites = settingsOwner.stopWritesForShutdown;
         const hostApiNetworkTransport = createHostApiNetworkTransport(async () => {
           const settings = await settingService.get();
           return {
@@ -2887,18 +2890,69 @@ async function setupRemoteConnection(
   remoteAssetNetwork: RemoteAssetNetworkPort,
   remoteRuntimeNetwork: RemoteRuntimeNetworkOptions | undefined,
   onDidRemoteClose: (exitCode: number) => void,
-  deployLockMode: DeployLockMode = "remote",
-  signal?: AbortSignal,
+  deployLockMode: DeployLockMode,
+  { signal, sessionIds, beginRecovery, finishRecovery }: WindowRemoteConnectionConnectRequest,
+  buildReattachedHandle: (
+    connection: RemoteConnection,
+  ) => WindowRemoteConnectionHandle<ServiceCollection, HostRemoteConnectionCapabilities>,
 ): Promise<HostRemoteConnection> {
   // 延迟加载 remote backend，避免 local 模式下因 ssh2 依赖链进入 asar 后崩溃
-  const { createRemoteBackend, connectRemote, pickRemoteRuntimeEnv } =
+  const { createRemoteBackend, connectRemoteAuto, connectDaemonRemote, pickRemoteRuntimeEnv } =
     await import("@zcode/server/remote");
   const backend = await createRemoteBackend(target);
-  const connection = await connectRemote(backend, {
+  // daemon 身份在连接建立后才确定；关闭回调闭包通过这个变量拿到它（不要读 connection 字段，
+  // 那个类型是 RemoteConnection，daemonIdentity 是 host 侧附加的语义）。
+  let daemonIdentity: HostRemoteConnection["daemonIdentity"];
+  // 重连状态机在连接建立后才知道 daemon 身份，这里先占位，onDidDaemonClose 时驱动它。
+  let daemonReconnect: {
+    start(
+      previous: { serverId: string; generation?: number; pid?: number; coreLogPath?: string },
+      reason: string,
+    ): Promise<unknown>;
+    cancel(): void;
+  } | null = null;
+  // daemon 关闭事件：初次连接与每一次 re-attach 后的新连接都必须挂同一个处理器，
+  // 否则第二次断线没有人监听（状态机会停在 recovered，用户看不到任何提示）。
+  const handleDaemonClose = (event: {
+    reason: "connection-closed" | "backend-disconnected" | "daemon-unavailable";
+    code: number;
+    message?: string;
+  }) => {
+    if (signal.aborted) return;
+    if (sessionIds.size === 0) {
+      // 无人使用的 SSH 缓存断线后直接退休；不能为已关闭的工作区另建会话。
+      onDidRemoteClose(event.code);
+      return;
+    }
+    console.log(
+      "[remote-daemon] connection closed:",
+      event.reason,
+      event.code,
+      event.message ?? "",
+    );
+    // 只有「连接断开」类事件才进入重连状态机：daemon-unavailable 说明远端服务本身没了，
+    // 重连没有意义（且不能静默切 stdio —— 那会另起一个 server，语义混乱）。
+    if (
+      daemonReconnect &&
+      daemonIdentity &&
+      (event.reason === "connection-closed" || event.reason === "backend-disconnected")
+    ) {
+      beginRecovery();
+      void daemonReconnect.start(daemonIdentity, event.reason).catch((error) => {
+        console.warn("[remote-daemon] reconnect state machine failed:", error);
+        onDidRemoteClose(event.code);
+      });
+      return;
+    }
+    onDidRemoteClose(event.code);
+  };
+  // 传输分派：远端已装可用的 zcode-server 时走常驻 daemon（断开只断 WS、会话存活），
+  // 否则零变化地走 stdio。
+  const connection = await connectRemoteAuto(backend, {
     ...remoteAssets,
     remoteAssetNetwork,
     remoteRuntimeNetwork,
-    signal,
+    signal: target.kind === "ssh" ? signal : undefined,
     // SSH/Docker 远端 server 由 host process 单独启动，不能依赖桌面 main 的环境继承。
     // 这里显式透传编译期版本，避免漏导入后生成裸 ZCODE_VERSION 引用导致 SSH 初始化直接 ReferenceError。
     appVersion: ZCODE_VERSION,
@@ -2911,6 +2965,121 @@ async function setupRemoteConnection(
     onDidRemoteClose: ({ code }) => {
       onDidRemoteClose(code);
     },
+    onDidDaemonClose: handleDaemonClose,
   });
-  return { ...connection, backend };
+  if (connection.transport === "daemon" && connection.daemon && connection.serverId) {
+    const identity = {
+      serverId: connection.serverId,
+      ...(connection.daemon.generation !== undefined
+        ? { generation: connection.daemon.generation }
+        : {}),
+      ...(connection.daemon.pid !== undefined ? { pid: connection.daemon.pid } : {}),
+      coreLogPath: connection.daemon.serverRoot + "/run/core.log",
+    };
+    // 重连只重跑 probe → admission → ticket → ws（端口可能已变），绝不回退 stdio。
+    const controller = createRemoteDaemonReconnectController({
+      reconnect: async () => {
+        const result = await connectDaemonRemote(backend, {
+          signal,
+          autoStart: false,
+          onDidDaemonClose: handleDaemonClose,
+        }).catch((error: unknown) => ({
+          available: false as const,
+          kind: "unusable" as const,
+          reason: error instanceof Error ? error.message : String(error),
+        }));
+        if (!result.available) {
+          return {
+            ok: false as const,
+            kind: result.kind,
+            reason: result.reason,
+            ...("coreLogPath" in result && result.coreLogPath
+              ? { coreLogPath: result.coreLogPath }
+              : {}),
+          };
+        }
+        // 不能在核对 daemon 身份前替换 registry：同一安装重启后仍可能返回相同 generation。
+        const next = result.connection;
+        return {
+          ok: true as const,
+          connection: next,
+          discard: () => next.dispose(),
+          identity: {
+            serverId: next.serverId!,
+            generation: next.daemon?.generation,
+            pid: next.daemon?.pid,
+            coreLogPath: identity.coreLogPath,
+          },
+        };
+      },
+      reattach: async (candidate) => {
+        // 首个 logical session 可能已经关闭；同一物理连接的其余所有者也必须换端口。
+        const owner = sessionIds.values().next().value;
+        if (!owner) {
+          candidate.discard();
+          return { ok: false as const, reason: "远程会话已关闭" };
+        }
+        let nextHandle: WindowRemoteConnectionHandle<
+          ServiceCollection,
+          HostRemoteConnectionCapabilities
+        >;
+        try {
+          nextHandle = buildReattachedHandle(candidate.connection);
+        } catch (error) {
+          // 构建 services 时尚未把 WS 交给 registry，失败必须在这里释放。
+          candidate.discard();
+          return {
+            ok: false as const,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+        if (!windowRemoteConnectionRegistry.replaceConnectionHandle(owner, nextHandle)) {
+          return { ok: false as const, reason: "远程连接已失效" };
+        }
+        // 恢复期间新加入的逻辑会话没有旧端口，等恢复完成后由其首次连接流程发放。
+        const attached = Array.from(sessionIds).filter(
+          (id) => windowRemoteConnectionRegistry.getSession(id)?.state === "online",
+        );
+        const replies = await Promise.all(
+          attached.map(async (id) => {
+            const ack = await requestDaemonReattach(id, signal);
+            return { id, ack };
+          }),
+        );
+        const failed = replies.find(({ id, ack }) => sessionIds.has(id) && !ack.ok);
+        if (failed || sessionIds.size === 0) {
+          return { ok: false as const, reason: failed?.ack.error ?? "远程会话已关闭" };
+        }
+        return { ok: true as const };
+      },
+      onStateChange: (state) => {
+        if (signal.aborted || sessionIds.size === 0) return;
+        if (state.kind === "recovered") finishRecovery();
+        if (state.kind === "disconnected" || state.kind === "needs-rebuild") {
+          // 恢复失败后不能把失效的 SSH services 继续放在可复用表里，也不能让端口继续接入。
+          onDidRemoteClose(-1);
+        }
+        // 结构化通道是唯一真相：main 转发到对应窗口，renderer 横幅消费。
+        // host 日志只作诊断留痕，不参与状态传递（避免日志字符串成为第二条真相）。
+        try {
+          parentPort?.postMessage({
+            type: HostResponseTypes.RemoteDaemonStatusChanged,
+            state,
+          });
+        } catch (error) {
+          console.warn("[remote-daemon] failed to publish state:", error);
+        }
+      },
+    });
+    daemonReconnect = controller;
+    daemonIdentity = identity;
+    // SSH backend 属于整个 registry entry，而不是某一代 WS；只在 entry 退休时取消重连和释放。
+    const release = () => {
+      controller.cancel();
+      backend.dispose();
+    };
+    if (signal.aborted) release();
+    else signal.addEventListener("abort", release, { once: true });
+  }
+  return { ...connection, backend, ...(daemonIdentity ? { daemonIdentity } : {}) };
 }

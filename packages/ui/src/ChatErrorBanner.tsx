@@ -52,6 +52,7 @@ const LOCALIZED_ERROR_CODES = new Set([
   // 历史任务模型不可用要按稳定 code 本地化，避免英文界面显示中文提示。
   "ZCODE_RUNTIME_MODEL_UNAVAILABLE",
   "ZCODE_BIGMODEL_TEAM_PLAN_MEMBER_REQUIRED",
+  "SESSION_DELETING",
 ]);
 
 const MODEL_CONFIG_MISSING_CODES = new Set([
@@ -128,6 +129,11 @@ export function ChatErrorBanner({
   const localizedErrorMessage = resolveChatErrorBannerDisplayMessage(error, intl);
   const modelConfigMissing = isModelConfigMissingError(error);
   const hookBlocked = error.code === "fault.runtime.hookBlocked";
+  // 窄屏下操作按钮可能挤掉整段恢复提示。提示独占一行，技术详情仍按需展开。
+  const showRecovery =
+    modelConfigMissing ||
+    error.code === "SESSION_DELETING" ||
+    error.code === "ZCODE_RUNTIME_MODEL_UNAVAILABLE";
   if (shouldSuppressChatErrorBanner(error)) {
     return null;
   }
@@ -195,7 +201,12 @@ export function ChatErrorBanner({
           "w-full flex flex-wrap items-center gap-2 rounded-xl bg-surface backdrop-blur-md border border-border px-3 py-2",
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2 text-ui-base text-foreground">
+        <div
+          className={cn(
+            "flex min-w-0 items-center gap-2 text-ui-base text-foreground",
+            showRecovery ? "basis-full" : "flex-[1_1_12rem]",
+          )}
+        >
           {hookBlocked ? (
             <AnchorIcon
               aria-hidden="true"
@@ -205,7 +216,9 @@ export function ChatErrorBanner({
           ) : (
             <InfoIcon aria-hidden="true" className="size-4 shrink-0" />
           )}
-          <div className="min-w-0 truncate font-medium">{localizedErrorMessage}</div>
+          <div className={cn("min-w-0 font-medium", !showRecovery && "truncate")}>
+            {localizedErrorMessage}
+          </div>
         </div>
 
         {modelConfigMissing ? (

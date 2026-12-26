@@ -10,6 +10,7 @@ import {
 } from "react";
 import type {
   AppSettings,
+  AppToolSearchMode,
   DangerousCommandPolicy,
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
@@ -70,6 +71,8 @@ import { SegmentPill } from "@/settings/PluginStoreListView.js";
 import { PluginsSection } from "@/settings/PluginsSection.js";
 import { HooksSection } from "@/settings/HooksSection.js";
 import { WorkspaceFileSearchSection } from "@/settings/WorkspaceFileSearchSection.js";
+import { WorkspaceAdditionalDirectoriesSection } from "@/settings/WorkspaceAdditionalDirectoriesSection.js";
+import { WorkspaceManagementSection } from "@/settings/WorkspaceManagementSection.js";
 import { MemorySettingsSection } from "@/settings/MemorySettingsSection.js";
 import { BrowserSettingsSection } from "@/settings/BrowserSettingsSection.js";
 import { ComputerUseSection } from "@/settings/ComputerUseSection.js";
@@ -276,12 +279,9 @@ export function SettingsPage({
   isDesktop,
   isWindowsDesktop,
   isMacDesktop,
-  windowsWindowControlsRightPaddingPx: _windowsWindowControlsRightPaddingPx,
   captionWorkspacePath,
   onBack,
   onCreateTask,
-  onOpenWorkspace,
-  allowOpenWorkspace = true,
   onLogin,
   onLogout,
   user,
@@ -289,12 +289,9 @@ export function SettingsPage({
   isDesktop?: boolean;
   isWindowsDesktop?: boolean;
   isMacDesktop?: boolean;
-  windowsWindowControlsRightPaddingPx?: number;
   captionWorkspacePath?: string | null;
   onBack?: () => void;
   onCreateTask?: (request?: CreateTaskRequest) => void;
-  onOpenWorkspace?: () => void;
-  allowOpenWorkspace?: boolean;
   onLogin?: () => void;
   onLogout?: () => void;
   user?: UserInfo | null;
@@ -900,6 +897,17 @@ export function SettingsPage({
     },
     [updateSharedSettings],
   );
+  const handleToolSearchModeChange = useCallback(
+    async (next: AppToolSearchMode) => {
+      setToolPolicySaving(true);
+      try {
+        await updateSharedSettings({ toolSearchMode: next });
+      } finally {
+        setToolPolicySaving(false);
+      }
+    },
+    [updateSharedSettings],
+  );
   const handleDangerousCommandPolicyChange = useCallback(
     async (next: DangerousCommandPolicy) => {
       setToolPolicySaving(true);
@@ -1044,21 +1052,6 @@ export function SettingsPage({
       toast(intl.formatMessage({ id: "settings.httpProxySavedHint" }));
     },
     [services.settingService, intl],
-  );
-  const handleDataBaseDirChange = useCallback(
-    async (dir: string) => {
-      await runSettingsActionAsync({
-        featureId: "settings.storage",
-        action: "change_data_directory",
-        trigger: "button",
-        operation: () => services.settingService.updateDataBaseDir(dir || undefined),
-        completed: { resultSource: "setting_service", requiresRestart: true },
-        failureStage: "data_directory_update",
-      });
-      // Bugfix: 迁移失败时不能先把本地状态改成失败路径，否则设置页会误显示为已切换。
-      setDataBaseDir(dir);
-    },
-    [services.settingService],
   );
   const handleTaskAutoArchiveEnabledChange = useCallback(
     async (enabled: boolean) => {
@@ -1752,7 +1745,7 @@ export function SettingsPage({
                               askUserQuestionAutoResolutionEnabled
                             }
                             modelIoFullRetentionEnabled={modelIoFullRetentionEnabled}
-                            onDataBaseDirChange={handleDataBaseDirChange}
+                            onDataBaseDirChange={platform.changeDataBaseDir}
                             onSelectDataBaseDir={selectDirectory}
                             onTerminalInheritSystemProfileChange={
                               handleTerminalInheritSystemProfileChange
@@ -1957,6 +1950,19 @@ export function SettingsPage({
                             workspacePath={activeWorkspacePath}
                             workspaceIdentity={activeWorkspaceIdentity}
                           />
+                        ) : activeSection === "workspaceAdditionalDirectories" ||
+                          activeSection === "workspaceManagement" ? (
+                          // 注册表与项目配置都由本机 Host 持有；远端断连时也不能改用远端设置。
+                          <ServiceProvider services={localHostServices}>
+                            {activeSection === "workspaceAdditionalDirectories" ? (
+                              <WorkspaceAdditionalDirectoriesSection
+                                workspacePath={activeWorkspacePath}
+                                workspaceIdentity={activeWorkspaceIdentity}
+                              />
+                            ) : (
+                              <WorkspaceManagementSection />
+                            )}
+                          </ServiceProvider>
                         ) : activeSection === "browser" ? (
                           <BrowserSettingsSection
                             isDesktop={Boolean(isDesktop)}
@@ -1986,8 +1992,10 @@ export function SettingsPage({
                           // 与当前打开哪个 workspace 无关。资源级启停归各自资源页。
                           <ToolPolicySection
                             policy={sharedSettings?.dangerousCommandPolicy}
+                            toolSearchMode={sharedSettings?.toolSearchMode}
                             saving={toolPolicySaving}
                             onChange={handleDangerousCommandPolicyChange}
+                            onToolSearchModeChange={handleToolSearchModeChange}
                           />
                         ) : activeSection === "feedback" ? (
                           // 「反馈与诊断」只依赖本机能力（GitHub 预填链接 / 本地日志归档），

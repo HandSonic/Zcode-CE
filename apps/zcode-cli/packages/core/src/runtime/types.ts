@@ -1,4 +1,4 @@
-import type { RuntimeInputPresentation } from "@zcode/contracts";
+import type { RuntimeInputPresentation, ToolSearchExecutionContext } from "@zcode/contracts";
 /* eslint-disable max-lines -- Runtime 类型集中承载 core/runtime 对外结构，拆分需要单独迁移。 */
 import { PermissionService, ToolScheduler } from "./deps.js";
 import type {
@@ -19,9 +19,14 @@ import type {
   StableForkGoalBoundaryMetadata,
   StableForkTargetMetadata,
   WorkspaceHookBundleSnapshot,
+  ToolSearchMode,
   WorkspaceId,
 } from "@zcode/contracts";
-import type { DangerousCommandPolicy, ZCodeProviderAccountAccess } from "@zcode/shared";
+import type {
+  DangerousCommandPolicy,
+  ExecutionState,
+  ZCodeProviderAccountAccess,
+} from "@zcode/shared";
 import type { EffectiveModelSelectionResult } from "@zcode/shared/model-selection";
 import type { RuntimeMessageEntry } from "../agent/message-history.js";
 import type {
@@ -40,6 +45,7 @@ import type {
   ModelNetworkStatusEvent,
   ModelMessageContentBlock,
   ModelReasoningContentBlock,
+  ModelTextContentBlock,
   ModelStreamRecoveryStatus,
   ModelToolCall,
   ModelToolContract,
@@ -117,6 +123,11 @@ import type { WorkspaceHookRuntimeAdmissionPort } from "../hooks/workspace-hook-
 // -----------------------------------------------
 
 export interface AgentRuntimeConfig {
+  /**
+   * 工具搜索（F14）的请求级模式。由 CLI `--toolsearch-mode` / `--prompt` 链路口径下发；
+   * 缺席即 off（行为与没有本功能时一致）。解析与目录过滤在 tool/search/exposure.ts。
+   */
+  toolSearch?: { mode?: ToolSearchMode };
   /** shared-host CUA request routing metadata; desktop is the safe default. */
   clientMode?: "desktop-continuous" | "web-remote-replayable";
   deliveryKind?: "desktop-continuous" | "web-remote-replayable";
@@ -250,10 +261,19 @@ export interface AgentRuntimeConfig {
   agentName?: string; // Default: "zcode-agent"
   workingDirectory?: string; // Required for context builder
   /**
+   * 本次运行的附加目录（X16）：仅投影到环境 prompt，供模型知道本次工作范围。
+   * 不参与文件/命令权限边界，也不改写 workingDirectory 与 workspace 身份。
+   */
+  additionalDirectories?: readonly string[];
+  /**
    * 调用方传入的实际工作区路径表示，用于 session 持久化与本地身份恢复。
    * 文件和命令执行仍只使用规范化后的 workingDirectory。
    */
   workspacePath?: string;
+  /** 初始项目；仅用于会话归属，不是工具 cwd。 */
+  ownerProjectPath?: string;
+  /** 由启动层核验执行目录与源项目的受管工作树关联，不能用前缀或 projectID 替代。 */
+  verifySessionDirectory?: (directory: string, project: string) => Promise<boolean>;
   /** 仅用于持久化隔离；文件与命令执行仍使用 workingDirectory。 */
   workspaceIdentity?: WorkspaceId;
   envInfo?: EnvInfo; // Optional, will be auto-detected if not provided
@@ -274,6 +294,11 @@ export interface ResumeSessionOptions {
    * 必须高于历史 session mode；交互式 resume 未指定时保持 undefined，让历史 mode 生效。
    */
   modeOverride?: CollaborationMode;
+  /**
+   * 调用方已算出的完整执行状态（模式与 Plan），覆盖历史 mode 与落盘的执行状态。子会话恢复时传入：
+   * 子会话模式必须按父会话当前状态重算，不能沿用子会话落盘时的模式。
+   */
+  executionStateOverride?: ExecutionState;
 }
 
 export interface MainTurnCacheHitAggregate {
@@ -446,7 +471,8 @@ export interface ModelExecutionContext {
   requestDependencies?: ModelRequestDependencies;
   subagents?: {
     foregroundModel: "submission";
-    background: "deny";
+    /** 上游 3.16.2：后台子代理允许 deny|allow；旧值仍兼容。 */
+    background: "deny" | "allow";
   };
 }
 
@@ -745,6 +771,8 @@ export interface PermissionDecisionResult {
 }
 
 export interface ExecuteToolsOptions {
+  /** 本次请求的搜索上下文：executor 用它做 DeferredToolCall 准入，ToolSearch handler 用它读目录。 */
+  toolSearch?: ToolSearchExecutionContext;
   automationTurn?: boolean;
   offPeakTurn?: boolean;
   signal?: AbortSignal;
@@ -848,12 +876,16 @@ export interface RunModelTextRequestOptions {
   onModelNetworkStatus?: (event: ModelNetworkStatusEvent) => void;
   streamRecovery?: ModelStreamRecoveryStatus;
   tools: ModelToolContract[];
+  /** native 模式的 provider 侧延迟加载标记；local/off 不设置（不发 beta/defer_loading）。 */
+  toolSearchEnabled?: boolean;
   traceContext: TraceContext;
 }
 
 export interface RuntimeModelStreamSnapshot {
   reasoning: ModelReasoningContentBlock[];
   text: string;
+  /** 按到达顺序的文字块；`text` 是它们的直接拼接。每块带 blockIndex。 */
+  textBlocks?: ModelTextContentBlock[];
 }
 
 export interface StreamedToolExecutionResult {
@@ -870,6 +902,8 @@ export interface RuntimeModelTextResult {
   providerMetadata?: Record<string, unknown>;
   reasoning?: ModelReasoningContentBlock[];
   text: string;
+  /** 按到达顺序的文字块，每块带 blockIndex；`text` 仍是所有文字块直接拼接。缺失时按旧数据写入和回放。 */
+  textBlocks?: ModelTextContentBlock[];
   toolCalls?: ModelToolCall[];
   usage: ModelUsage;
 }

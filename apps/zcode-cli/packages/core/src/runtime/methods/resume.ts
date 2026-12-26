@@ -1,3 +1,4 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 prompt 快照（system 字节稳定）。
 import { restorePermissionGrantMarker } from "../helpers/permission-grant-resume.js";
 import { executionStateSchema, resolveExecutionState } from "@zcode/shared";
 import { SESSION_ENTRY_EXECUTION_STATE } from "@zcode/contracts";
@@ -34,7 +35,8 @@ import {
   getSessionShellSelection,
   restoreSessionShellEnvironmentSelectionForResume,
 } from "./session-shell-environment.js";
-import { repairPersistedRemoteSessionPaths } from "../helpers/persisted-remote-session-path-repair.js";
+import { loadPromptSnapshot } from "../helpers/prompt-snapshot.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 import {
   restoreWorkspaceCheckpointEntries,
   restoreWorkspaceFileRewindEntries,
@@ -69,24 +71,22 @@ export async function resumeFromStore(
   }
 
   const traceContext = options?.traceContext ?? this.rootTraceContext;
-  const persistedSession = await this.sessionStore.getSession(this.sessionId);
-  if (!persistedSession || persistedSession.time.archived !== undefined) {
+  // 归档只是列表过滤；软删、删除凭据和错误归属必须在读取正文之前阻断。
+  const session = await readRuntimeSession(this, (error) => {
+    this.logger?.warn("Session path repair persistence failed; using in-memory repair", {
+      ...traceContextToLogContext(traceContext),
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "session.path_repair.persist_failed",
+      module: "core.runtime",
+      sessionId: this.sessionId,
+    });
+  });
+  if (!session) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: { sessionId: this.sessionId },
       recoverable: true,
     });
   }
-  const session = await repairPersistedRemoteSessionPaths(this.sessionStore, persistedSession, {
-    onPersistenceFailure: (error) => {
-      this.logger?.warn("Session path repair persistence failed; using in-memory repair", {
-        ...traceContextToLogContext(traceContext),
-        errorMessage: error instanceof Error ? error.message : String(error),
-        event: "session.path_repair.persist_failed",
-        module: "core.runtime",
-        sessionId: this.sessionId,
-      });
-    },
-  });
 
   const messages =
     options?.persistedMessages ??
@@ -145,11 +145,14 @@ export async function resumeFromStore(
     workspaceRoot: this.workspaceRoot,
   });
   await this.ensureContextInitialized(traceContext);
+  // 第一个轮次重建前缀前装好 prompt 快照，恢复后的请求发送会话记录的 system。
+  await loadPromptSnapshot(this, traceContext);
   const recoveredCompactTimelineCount = await this.recoverInterruptedCompactTimelines(
     messages,
     traceContext,
   );
   const hydration = await hydrateMessageHistoryFromSession({
+    logger: this.logger,
     artifactStore: this.artifactStore,
     branchCutAfterMessageId,
     history: this.messageHistory,
@@ -214,6 +217,9 @@ export async function resumeFromStore(
   if (savedExecution.success && options?.modeOverride === undefined) {
     Object.assign(this.config, savedExecution.data);
   }
+  // 修复原因：子会话恢复曾沿用落盘的执行状态，父会话从 yolo 改为 build 后，恢复的子会话仍免审批执行命令；
+  // 调用方给出的完整执行状态最后生效，覆盖上面的历史 mode 与落盘状态。
+  if (options?.executionStateOverride) Object.assign(this.config, options.executionStateOverride);
 
   await restorePermissionGrantMarker(this, traceContext);
 

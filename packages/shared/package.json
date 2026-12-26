@@ -7,6 +7,8 @@
     "./runtime-env": "./src/runtimeEnv.ts",
     "./mcp": "./src/mcp.ts",
     "./mcpDisabledTools": "./src/mcpDisabledTools.ts",
+    "./gitReadPolicy": "./src/gitReadPolicy.ts",
+    "./skill-path-policy": "./src/skill-path-policy.ts",
     "./runtime-tool-runtime": "./src/runtime-tool-runtime.ts",
     "./node-repl-browser-broker": "./src/browser-use/nodeReplBroker.ts",
     "./process-diagnostic": "./src/process-diagnostic.ts",
@@ -15,6 +17,8 @@
     "./model-config": "./src/model-config.ts",
     "./config-schema": "./src/config-schema.ts",
     "./node": "./src/node.ts",
+    "./credential-security": "./src/credential-security/module.ts",
+    "./credential-paths": "./src/credentialPaths.ts",
     "./zcodeEndpoint": "./src/zcodeEndpoint.ts",
     "./workspaceFileSearch": "./src/workspaceFileSearch.ts",
     "./workspaceFileEntriesCodec": "./src/workspaceFileEntriesCodec.ts",
@@ -35,7 +39,7 @@
     "zod": "4.6.5"
   },
   "devDependencies": {
-    "@modelcontextprotocol/ext-apps": "2.0.0",
+    "@modelcontextprotocol/ext-apps": "2.0.4",
     "typescript": "^6.0.2"
   }
 }

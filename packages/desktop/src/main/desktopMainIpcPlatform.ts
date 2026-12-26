@@ -1,3 +1,4 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v4.0.0 (a4b44451, Apache-2.0) 并入本波安全/稳定性修复（详见 docs/development/upstream-sync.md）。
 /* eslint-disable max-lines -- 桌面平台 IPC 集中装配，拆散会让权限边界更难审计；行数随平台能力增长。 */
 import { BrowserWindow, dialog, ipcMain, nativeTheme } from "electron";
 import { readZCodeStdioTapDevState } from "@zcode/services/node";
@@ -22,15 +23,20 @@ import {
   type CreateTempTextAttachmentRequest,
   type UpdateStatePayload,
   type WindowControlsOverlayReadyPayload,
+  type FileApplicationTarget,
 } from "@zcode/shared";
-import { getInstalledEditors } from "./editors.js";
+import { getAppIconDataUrl, getInstalledEditors } from "./editors.js";
+import {
+  createFileApplicationService,
+  type ConfirmExecutableFileOpen,
+} from "./file-open-apps/index.js";
 import { getApplicationIcon } from "./applicationIcons.js";
 import { exportLogs } from "./exportLogs.js";
 import { resolveCommunityUrl } from "./desktopCommandHandlers.js";
 import { openInEditor } from "./openInEditor.js";
 import {
-  openResourceManager,
   getResourceUsageSnapshot,
+  isMainApplicationWindowWebContents,
   setResourceUsageSamplingActive,
 } from "./resourceManagerWindow.js";
 import { registerResourceManagerStorageIpc } from "./resourceManagerStorage.js";
@@ -38,7 +44,7 @@ import { applyWindowsTitleBarTheme, getWindowOverlayTheme } from "./desktopWindo
 import { syncWindowControlsOverlayForZoomLevel } from "./desktopWindowButtonPosition.js";
 import { resolveDesktopZoomLevelFromFactor } from "./desktopZoom.js";
 import { resolveDesktopWindowChromeState } from "./desktopWindowChromeState.js";
-import { handleWindowUnreadCountSync } from "./desktopWindowLifecycle.js";
+import { handleWindowUnreadTasksSync } from "./desktopWindowLifecycle.js";
 import { captureWindowScreenshot, openPathInFileManager } from "./desktopMainIpcHelpers.js";
 import { registerCuaPermissionIpcHandlers } from "./desktopCuaPermissionIpc.js";
 import {
@@ -71,18 +77,21 @@ export function registerPlatformIpcHandlers(options: {
     warn: (...args: unknown[]) => void;
   };
   applyApplicationLocale: (locale: Locale) => Promise<void>;
+  /** 系统关联应用打开可执行类文件前的用户确认（见 file-open-apps/executableOpenGuard）。 */
+  confirmExecutableFileOpen: ConfirmExecutableFileOpen;
   resolveSystemLocale: () => Locale;
   focusWorkspaceInExistingWindow: (
     path: string,
     extra?: { skipWindowId?: number },
   ) => { activated: boolean; winId?: number };
   windowWorkspaceMap: Map<number, Set<string>>;
-  windowUnreadCountMap: Map<number, number>;
+  unreadTasksByWindow: Map<number, readonly string[]>;
   currentApplicationLocale: () => Locale;
   executeDesktopCommand: (
     command: DesktopCommandId,
     senderWindow?: BrowserWindow | null,
   ) => Promise<unknown>;
+  changeDataBaseDir: (baseDir: string) => Promise<void>;
   acknowledgePostUpdateReleaseNotes: (version: string) => Promise<void>;
   syncActiveTaskSession: (windowId: number, sessionId: string | null) => void;
   syncTaskRealtimeWorkspaceKeys: (windowId: number, workspaceKeys: Iterable<string>) => void;
@@ -129,6 +138,16 @@ export function registerPlatformIpcHandlers(options: {
       return null;
     }
     return result.filePaths[0];
+  });
+
+  ipcMain.handle(PlatformChannels.SelectDirectories, async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ["openDirectory", "multiSelections", "createDirectory"],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+    return result.filePaths;
   });
 
   ipcMain.handle(PlatformChannels.SelectFiles, async () => {
@@ -190,9 +209,9 @@ export function registerPlatformIpcHandlers(options: {
   });
   registerResourceManagerStorageIpc();
   ipcMain.handle(PlatformChannels.GetZCodeStdioTapDevState, () => readZCodeStdioTapDevState());
-  ipcMain.on(PlatformChannels.OpenResourceManager, () => {
-    openResourceManager();
-  });
+  // PlatformChannels.OpenResourceManager 已删除：全仓没有任何发送方，
+  // 资源管理器实际走 platform.executeDesktopCommand(DesktopCommandIds.OpenResourceManager)。
+  // 留一个永不触发的 ipcMain.on 只会让后续接线者误以为通道是通的（审计 S3）。
 
   ipcMain.handle(
     PlatformChannels.LoadMcpFromUserDirectory,
@@ -262,11 +281,11 @@ export function registerPlatformIpcHandlers(options: {
     }
   });
 
-  ipcMain.on(PlatformChannels.SyncWindowUnreadCount, (event, payload: unknown) => {
-    handleWindowUnreadCountSync(
+  ipcMain.on(PlatformChannels.SyncWindowUnreadTasks, (event, payload: unknown) => {
+    handleWindowUnreadTasksSync(
       BrowserWindow.fromWebContents(event.sender),
       payload,
-      options.windowUnreadCountMap,
+      options.unreadTasksByWindow,
       options.logger,
     );
   });
@@ -398,6 +417,21 @@ export function registerPlatformIpcHandlers(options: {
     return resolveDesktopWindowChromeState(senderWindow?.isMaximized() ?? false);
   });
   ipcMain.handle(PlatformChannels.GetInstalledEditors, () => getInstalledEditors());
+  // 「打开方式」：枚举系统关联应用。平台不支持或系统调用失败一律返回空数组（不抛错）——
+  // UI 据此降级为只剩默认打开，这是能力检测而不是错误路径。
+  const fileApplications = createFileApplicationService({
+    confirmExecutableOpen: options.confirmExecutableFileOpen,
+    getIcon: (id, path) => getAppIconDataUrl(id, path),
+    logger: { warn: (message, detail) => options.logger.warn(message, detail) },
+  });
+  ipcMain.handle(PlatformChannels.GetFileApplications, (_event, target: FileApplicationTarget) =>
+    fileApplications.getFileApplications(target),
+  );
+  ipcMain.handle(
+    PlatformChannels.OpenFileWithApplication,
+    (_event, payload: { applicationId: string; target: FileApplicationTarget }) =>
+      fileApplications.openFileWithApplication(payload?.applicationId, payload?.target),
+  );
   ipcMain.handle(
     PlatformChannels.GetApplicationIcon,
     (_event, request: string | ApplicationIconRequest) => getApplicationIcon(request),
@@ -414,6 +448,16 @@ export function registerPlatformIpcHandlers(options: {
       openInEditor(payload.editorId, payload.path, payload.options),
   );
 
+  ipcMain.handle(PlatformChannels.ChangeDataBaseDir, (event, baseDir: unknown) => {
+    if (
+      event.senderFrame !== event.sender.mainFrame ||
+      !isMainApplicationWindowWebContents(event.sender.id) ||
+      typeof baseDir !== "string"
+    ) {
+      throw new Error("Invalid data directory request");
+    }
+    return options.changeDataBaseDir(baseDir);
+  });
   ipcMain.handle(PlatformChannels.ExecuteDesktopCommand, async (event, command: string) => {
     const senderWindow = BrowserWindow.fromWebContents(event.sender);
     const isKnownCommand = (Object.values(DesktopCommandIds) as string[]).includes(command);
