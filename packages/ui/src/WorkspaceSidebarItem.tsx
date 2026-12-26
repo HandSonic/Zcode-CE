@@ -70,8 +70,6 @@ import {
   applyTaskQueryCacheMutation,
   invalidateTaskQueryCacheByScopes,
 } from "@/store/taskQueryCacheStore.js";
-import { useRemotePinnedTaskStore } from "@/store/remotePinnedTaskStore.js";
-import { useRemoteTimelineTaskStore } from "@/store/remoteTimelineTaskStore.js";
 import { logger } from "@/logger.js";
 import {
   RemoteSyncDialogs,
@@ -155,6 +153,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   runtimeState,
   persistedSessionCount,
   lastActivityAt,
+  displayNameOverride,
   isRegistryDerived = false,
 }: {
   tab: WorkspaceTabState;
@@ -162,11 +161,12 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   isExpanded: boolean;
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
-  toggleWorkspaceExpanded: (workspacePath: string) => void;
+  toggleWorkspaceExpanded: (workspaceKey: string) => void;
   onSelectTask: (
     targetWorkspacePath: string,
     taskId: string,
     targetWorkspaceIdentity?: string,
+    expectedUnreadAt?: number,
   ) => void;
   onStartDraftInWorkspace: (targetWorkspacePath: string, targetWorkspaceIdentity?: string) => void;
   taskItems: ZCodeTaskMeta[];
@@ -195,6 +195,8 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   /** 持久层会话数（注册表事实）。 */
   persistedSessionCount?: number | null;
   lastActivityAt?: number | null;
+  /** B′ 展示名：用户覆盖优先于 tab.label（仅展示，不影响身份/路径）。 */
+  displayNameOverride?: string;
   /**
    * 本行由服务端注册表派生（本客户端设置里没有它）。不是真 tab：
    * 关闭按钮等「对 tab 操作」的入口必须隐藏，点开走 onOpenRegistryWorkspace。
@@ -213,7 +215,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
   const removeOptimisticTaskListItem = useZCodeSessionStore(
     (state) => state.removeOptimisticTaskListItem,
   );
-  const setTaskUnreadIndicator = useZCodeSessionStore((state) => state.setTaskUnreadIndicator);
   const services = useWorkspaceServices(
     tab.workspacePath,
     tab.remoteSessionId,
@@ -247,7 +248,10 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
     isDisconnectedRemoteWorkspace && reconnectingRemoteWorkspaceKeys.includes(remoteWorkspaceKey),
   );
   const remoteWorkspaceError = remoteWorkspaceErrorByWorkspaceKey[remoteWorkspaceKey];
-  const workspaceSidebarLabel = formatRemoteWorkspaceDisplayLabel(tab.label, tab.remoteTarget);
+  const workspaceSidebarLabel = formatRemoteWorkspaceDisplayLabel(
+    displayNameOverride?.trim() || tab.label,
+    tab.remoteTarget,
+  );
   const sshWorkspaceTooltipDetails = getSshWorkspaceTooltipDetails(tab);
   const reconnectRuntimeLogs =
     reconnectingRemoteWorkspaceLogsByWorkspaceKey[remoteWorkspaceKey] ?? [];
@@ -315,7 +319,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
           onStartDraftInWorkspace(tab.workspacePath, tab.workspaceIdentity);
         }
       } else if (isExpanded) {
-        toggleWorkspaceExpanded(tab.workspacePath);
+        toggleWorkspaceExpanded(tab.workspaceIdentity?.trim() || tab.workspacePath);
       }
     },
     [
@@ -332,9 +336,14 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
     (taskId: string) => {
       // 性能优化：上层 handleSelectTask 已经会按 workspacePath 激活 tab。
       // 这里重复 activate 会额外触发一轮 tab store 更新，把整列 workspace 行都带着重渲染一次。
-      onSelectTask(tab.workspacePath, taskId, tab.workspaceIdentity);
+      onSelectTask(
+        tab.workspacePath,
+        taskId,
+        tab.workspaceIdentity,
+        findCurrentTaskItem(taskId)?.unreadAt,
+      );
     },
-    [onSelectTask, tab.workspaceIdentity, tab.workspacePath],
+    [findCurrentTaskItem, onSelectTask, tab.workspaceIdentity, tab.workspacePath],
   );
 
   const handleActionMouseDown = useCallback((event: MouseEvent<HTMLElement>) => {
@@ -470,7 +479,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
 
       onOpenFileTree({
         workspacePath: tab.workspacePath,
-        workspaceName: tab.label,
+        workspaceName: displayNameOverride?.trim() || tab.label,
         workspaceIdentity: tab.workspaceIdentity,
         workspaceRemoteSessionId: tab.remoteSessionId,
       });
@@ -525,9 +534,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
         resolvedTitleLength: meta.title.length,
       });
       upsertOptimisticTaskListItem(tab.workspacePath, meta, tab.workspaceIdentity);
-      if (tab.workspaceIdentity) {
-        useRemoteTimelineTaskStore.getState().upsertTask(meta);
-      }
       applyTaskQueryCacheMutation({
         previousTask: previousTask ?? meta,
         nextTask: meta,
@@ -558,20 +564,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
       }
       const previousTask = findCurrentTaskItem(taskId);
       if (previousTask) {
-        // workspace 内 pin 以前等远端/本地 RPC 返回后才更新全局 pinned 缓存，
-        // pin 区会先消失再补回来。这里先乐观同步列表成员关系，失败时回滚。
-        if (tab.workspaceIdentity && pinned) {
-          useRemotePinnedTaskStore.getState().upsertTask(previousTask);
-          useRemoteTimelineTaskStore
-            .getState()
-            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-        }
-        if (tab.workspaceIdentity && !pinned) {
-          useRemotePinnedTaskStore
-            .getState()
-            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-          useRemoteTimelineTaskStore.getState().upsertTask(previousTask);
-        }
         applyTaskQueryCacheMutation({
           previousTask,
           nextTask: previousTask,
@@ -587,18 +579,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
           ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
         });
         removeOptimisticTaskListItem(tab.workspacePath, taskId, tab.workspaceIdentity);
-        if (tab.workspaceIdentity && pinned) {
-          useRemotePinnedTaskStore.getState().upsertTask(meta);
-          useRemoteTimelineTaskStore
-            .getState()
-            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-        }
-        if (tab.workspaceIdentity && !pinned) {
-          useRemotePinnedTaskStore
-            .getState()
-            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-          useRemoteTimelineTaskStore.getState().upsertTask(meta);
-        }
         applyTaskQueryCacheMutation({
           previousTask: previousTask ?? meta,
           nextTask: meta,
@@ -608,18 +588,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
         return meta;
       } catch (error) {
         if (previousTask) {
-          if (tab.workspaceIdentity && pinned) {
-            useRemotePinnedTaskStore
-              .getState()
-              .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-            useRemoteTimelineTaskStore.getState().upsertTask(previousTask);
-          }
-          if (tab.workspaceIdentity && !pinned) {
-            useRemotePinnedTaskStore.getState().upsertTask(previousTask);
-            useRemoteTimelineTaskStore
-              .getState()
-              .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-          }
           applyTaskQueryCacheMutation({
             previousTask,
             nextTask: previousTask,
@@ -652,14 +620,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
         ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
       });
       removeTaskState(tab.workspacePath, taskId, tab.workspaceIdentity);
-      if (tab.workspaceIdentity) {
-        useRemoteTimelineTaskStore
-          .getState()
-          .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-        useRemotePinnedTaskStore
-          .getState()
-          .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-      }
       applyTaskQueryCacheMutation({
         previousTask: previousTask ?? meta,
         nextTask: meta,
@@ -684,17 +644,15 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
         return null;
       }
       const previousTask = findCurrentTaskItem(taskId);
+      if (!unread && previousTask?.unreadAt == null) return previousTask;
       const meta = await zcodeTaskService.setTaskUnread({
         taskId,
         workspacePath: tab.workspacePath,
         unread,
+        ...(!unread ? { expectedUnreadAt: previousTask?.unreadAt } : {}),
         ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
       });
-      setTaskUnreadIndicator(tab.workspacePath, taskId, unread, tab.workspaceIdentity);
       upsertOptimisticTaskListItem(tab.workspacePath, meta, tab.workspaceIdentity);
-      if (tab.workspaceIdentity) {
-        useRemoteTimelineTaskStore.getState().upsertTask(meta);
-      }
       applyTaskQueryCacheMutation({
         previousTask: previousTask ?? meta,
         nextTask: meta,
@@ -704,7 +662,6 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
       return meta;
     },
     [
-      setTaskUnreadIndicator,
       readOnlyReason,
       tab.workspaceIdentity,
       tab.workspacePath,
@@ -788,7 +745,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
        * 「未启动」徽标已移除（fix.2 / Task F1）。
        *
        * 为什么删：徽标挂在工作区行上，而 runtime 是按工作区懒启动的，所以首屏几乎每行都带它
-       * （实测 29 行里 28 行带徽标，见 .reverse/40-remote-control/M1-CRITERIA-3-4.md:37）。
+       * （实测 29 行里 28 行带徽标，见 .local/reports/remote/workspace-registry-m1/M1-CRITERIA-3-4.md:37）。
        * 一个恒亮、几乎人人有份的徽标不携带信息，只会变成噪音。
        *
        * 为什么可以删而不会退回「以为会话丢了」：列会话不需要 runtime（数据在 SQLite），

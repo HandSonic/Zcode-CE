@@ -12,11 +12,13 @@ import process from "node:process";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectRuntimeModuleClosureEntries } from "./runtime-dependency-closure.mjs";
-import { resolveDesktopProductIdentity } from "./desktop-product-identity.mjs";
 import {
   findDesktopNativePackageViolations,
+  isRuntimeModuleOutsideTargetPlatform,
   parseAsarListWithPackState,
+  resolvePackagedDesktopPaths,
 } from "./desktop-native-package-policy.mjs";
+import { findDisallowedPreloadRequires, toAsarEntryLookupPath } from "./preload-require-policy.mjs";
 import {
   resolveSpawnRuntimeOptions,
   runCommand,
@@ -41,9 +43,6 @@ const runtimeModuleLookupRoots = [
 const pnpmCommand = "pnpm";
 const DEFAULT_TARGET_OS = "mac";
 const DEFAULT_TARGET_ARCH = "arm64";
-const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
-const desktopDistRoot = resolve(desktopRoot, desktopDistDir);
-const desktopProductIdentity = resolveDesktopProductIdentity(process.env);
 
 const osAliasMap = new Map([
   ["mac", "mac"],
@@ -112,7 +111,12 @@ const requiredRuntimeModules = [
   // 抛 ERR_MODULE_NOT_FOUND（启动期不报，属"打包能过、用起来才炸"）。
   // 与上游 v3.14.3 的 desktop/scripts/bundle.mjs:113 同一处置。
   "@larksuiteoapi/node-sdk",
+  // 凭据 v2 的系统凭据库原生模块（惰性 import、原生 .node）。与 electron-builder.config.js
+  // 的 REQUIRED_ASAR_RUNTIME_MODULES 同口径：产物里必须有主包与目标平台变体，
+  // 缺了不会崩，只会静默回退到私有文件，因此必须在最终产物上机械校验。
+  "@napi-rs/keyring",
 ];
+const publishPolicies = new Set(["always", "onTag", "onTagOrDraft", "never"]);
 const electronBuilderRetryCount = 3;
 const electronBuilderRetryDelayMs = 5_000;
 const electronBuilderHeartbeatIntervalMs = 30_000;
@@ -251,12 +255,15 @@ function printHelp() {
   --arch, -a <x64|arm64>       目标 CPU 架构，默认 arm64
   --skip-prepare               跳过 prepare:runtime-assets
   --skip-build                 跳过 pnpm build
+  --publish <策略>             透传给 electron-builder：always / onTag / onTagOrDraft / never
+                               （不传时保持 electron-builder 的隐式推断）
   --dry-run                    只打印最终命令，不执行打包
   -h, --help                   查看帮助
 
 环境变量:
   ZCODE_TARGET_OS              与 --os 等价
   ZCODE_TARGET_ARCH            与 --arch 等价
+  ZCODE_PUBLISH                与 --publish 等价
 `);
 }
 
@@ -282,6 +289,7 @@ function parseArgs(argv) {
     arch: process.env.ZCODE_TARGET_ARCH ?? null,
     skipPrepare: process.env.ZCODE_SKIP_PREPARE === "1",
     skipBuild: process.env.ZCODE_SKIP_BUILD === "1",
+    publish: process.env.ZCODE_PUBLISH ?? null,
     dryRun: false,
     positionals: [],
   };
@@ -335,6 +343,17 @@ function parseArgs(argv) {
       continue;
     }
 
+    if (arg === "--publish") {
+      options.publish = argv[index + 1] ?? null;
+      index += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--publish=")) {
+      options.publish = arg.slice("--publish=".length);
+      continue;
+    }
+
     if (arg.startsWith("-")) {
       throw new Error(`不支持的参数: ${arg}`);
     }
@@ -352,11 +371,17 @@ function parseArgs(argv) {
   const resolvedOs = normalizeOs(options.os ?? positionalOs ?? DEFAULT_TARGET_OS);
   const resolvedArch = normalizeArch(options.arch ?? positionalArch ?? DEFAULT_TARGET_ARCH);
 
+  const publish = options.publish?.trim() || null;
+  if (publish != null && !publishPolicies.has(publish)) {
+    throw new Error(`不支持的发布策略: ${publish}（可选 ${[...publishPolicies].join(" / ")}）`);
+  }
+
   return {
     os: resolvedOs,
     arch: resolvedArch,
     skipPrepare: options.skipPrepare,
     skipBuild: options.skipBuild,
+    publish,
     dryRun: options.dryRun,
   };
 }
@@ -373,8 +398,7 @@ function run(command, args, envPatch = {}) {
   });
 }
 
-function findBuiltArtifact(os, arch) {
-  const distRoot = desktopDistRoot;
+function findBuiltArtifact(os, arch, distRoot) {
   const extensions = artifactExtensionsByOs[os] ?? [];
   const candidates = [];
 
@@ -597,44 +621,8 @@ async function runElectronBuilderWithRetry(args, envPatch) {
   }
 }
 
-function resolveAppAsarPath(os, arch) {
-  if (os === "mac") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "mac-arm64" : "mac",
-      `${desktopProductIdentity.productName}.app`,
-      "Contents",
-      "Resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "win") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "linux") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  throw new Error(`不支持的目标操作系统: ${os}`);
-}
-
-function verifyPackagedRuntimeDependencies(os, arch) {
-  const appAsarPath = resolveAppAsarPath(os, arch);
+function verifyPackagedRuntimeDependencies({ resourcesDir, targetPlatformKey }) {
+  const appAsarPath = join(resourcesDir, "app.asar");
   if (!existsSync(appAsarPath)) {
     throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
   }
@@ -651,7 +639,6 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   );
   const asarEntries = asarEntriesWithPackState.map((entry) => entry.path);
 
-  const targetPlatformKey = `${os === "mac" ? "darwin" : os === "win" ? "win32" : os}-${arch}`;
   const nativePackageViolations = findDesktopNativePackageViolations(
     asarEntriesWithPackState,
     targetPlatformKey,
@@ -665,7 +652,9 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   const runtimeModules = collectRuntimeModuleClosureEntries(
     requiredRuntimeModules,
     runtimeModuleLookupRoots,
-  );
+    // 原生模块的 6 个已安装平台变体都会进入闭包；产物只允许目标平台那一个，
+    // 不先过滤会把被 files 规则裁掉的变体误报成"缺少运行时依赖"。
+  ).filter((entry) => !isRuntimeModuleOutsideTargetPlatform(entry.moduleName, targetPlatformKey));
   const resolvableRuntimeModules = runtimeModules.filter((entry) => {
     if (!entry.sourceModulePath) {
       // afterPack 会按当前平台实际可解析依赖注入；bundle 校验也需保持同口径。
@@ -694,10 +683,60 @@ function verifyPackagedRuntimeDependencies(os, arch) {
       throw new Error(`打包产物缺少运行时依赖 ${moduleName}: ${appAsarPath}`);
     }
   }
+
+  // 沙箱 preload 的外置 require 是启动级故障，且只有产物形态能暴露它（typecheck/lint/单测全绿也会漏）：
+  // preload 运行在 sandbox=true 的 renderer 里，require 只认 electron 与 Node 内建模块，任何第三方包
+  // （issue #6 的 zod：7 个 preload 产物里 6 个带裸 require("zod")）都会让 preload 加载失败 ⇒
+  // contextBridge 未建立 ⇒ renderer 解引用 window.zcode 抛错 ⇒ 整窗空白。这里对最终 app.asar 做机械校验。
+  assertPreloadRequiresSandboxSafe(appAsarPath, asarEntries);
+}
+
+/**
+ * 校验 app.asar 内全部 `out/preload/*.cjs` 只 require 沙箱可用的模块。
+ *
+ * 放在 verifyPackagedRuntimeDependencies 末尾是刻意的：既有校验（越界 native / 运行时依赖闭包）
+ * 先跑，保持它们原有的失败顺序与错误信息不变。
+ *
+ * @param {string} appAsarPath
+ * @param {ReadonlyArray<string>} asarEntries 形如 `/out/preload/index.cjs` 的 POSIX 路径
+ */
+function assertPreloadRequiresSandboxSafe(appAsarPath, asarEntries) {
+  const preloadEntries = asarEntries.filter((entry) => /^\/out\/preload\/.+\.cjs$/.test(entry));
+  if (preloadEntries.length === 0) {
+    // fail-closed：preload 产物全都不见了，比"没违规"更值得让人看一眼（入口改名/漏构建都会走到这里）。
+    throw new Error(
+      `打包产物的 app.asar 里没有 out/preload/*.cjs，无法校验 preload 依赖: ${appAsarPath}`,
+    );
+  }
+
+  // @electron/asar 的 API 与 CLI 同源（上面已用 createRequire 解析过它的包路径），直接读内容，
+  // 不落盘、不污染 cwd。
+  const asar = requireFromBundle("@electron/asar");
+  const preloadFiles = preloadEntries.map((entry) => ({
+    path: entry,
+    // 必须按当前平台的分隔符查询：@electron/asar 用 path.sep 切分目录，Windows 上传 POSIX
+    // 路径会报 "was not found in this archive"（3.16.3-ce.1.fix.1 的 Windows 构建实测）。
+    content: asar.extractFile(appAsarPath, toAsarEntryLookupPath(entry)).toString("utf8"),
+  }));
+
+  const violations = findDisallowedPreloadRequires(preloadFiles);
+  if (violations.length === 0) {
+    return;
+  }
+
+  const detail = violations
+    .map((violation) => `- ${violation.file} -> ${violation.module}`)
+    .join("\n");
+  throw new Error(
+    `打包 preload 含沙箱不可用的外置 require（sandbox preload 只允许 electron 与 Node 内建模块）:\n${detail}\n` +
+      "修复：把上面这些包加进 packages/desktop/tsup.config.ts 的 preload 构建块 noExternal（让它们被内联），" +
+      "不要靠把依赖装进 app.asar 解决——沙箱 preload 根本不允许 require 第三方模块。",
+  );
 }
 
 async function main() {
-  const { os, arch, skipPrepare, skipBuild, dryRun } = parseArgs(process.argv.slice(2));
+  const { os, arch, skipPrepare, skipBuild, publish, dryRun } = parseArgs(process.argv.slice(2));
+  const packaged = resolvePackagedDesktopPaths(os, arch);
   const buildArgs = [
     "exec",
     "electron-builder",
@@ -707,8 +746,15 @@ async function main() {
     archBuilderFlagMap[arch],
   ];
 
+  if (publish != null) {
+    // CI 始终传 never，避免 electron-builder 在冒烟通过前发布。
+    buildArgs.push("--publish", publish);
+  }
+
   console.log(`[bundle] target=${os}/${arch}`);
-  console.log(`[bundle] skipPrepare=${skipPrepare} skipBuild=${skipBuild}`);
+  console.log(
+    `[bundle] skipPrepare=${skipPrepare} skipBuild=${skipBuild} publish=${publish ?? "(隐式)"}`,
+  );
 
   const buildEnv = {
     ZCODE_TARGET_OS: os,
@@ -727,7 +773,8 @@ async function main() {
   }
 
   if (!skipBuild) {
-    run(pnpmCommand, ["build"], buildEnv);
+    // build 会重复准备运行时资源，也会让 --skip-prepare 失效。
+    run(pnpmCommand, ["build:no-runtime-assets"], buildEnv);
   }
 
   await runTimedAsync("bundle:electron-builder", () =>
@@ -735,10 +782,10 @@ async function main() {
   );
 
   runTimedSync("bundle:verify-runtime-dependencies", () =>
-    verifyPackagedRuntimeDependencies(os, arch),
+    verifyPackagedRuntimeDependencies(packaged),
   );
 
-  const artifactPath = findBuiltArtifact(os, arch);
+  const artifactPath = findBuiltArtifact(os, arch, packaged.distRoot);
   runTimedSync("bundle:audit-bundle-size", () =>
     run(process.execPath, [
       resolve(desktopRoot, "scripts", "audit-bundle-size.mjs"),

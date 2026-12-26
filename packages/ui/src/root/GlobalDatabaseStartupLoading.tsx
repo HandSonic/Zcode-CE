@@ -34,7 +34,6 @@ export function GlobalDatabaseStartupLoading({
   const phase = state?.phase ?? "starting";
   const labelId = startupLabelId(state, visible);
   const label = intl.formatMessage({ id: labelId });
-  const errorCode = state?.errorCode ?? "sql_failed";
   const canRetry = state ? canRetryDatabaseStartup(state) : false;
   const copy = async () => {
     try {
@@ -67,14 +66,8 @@ export function GlobalDatabaseStartupLoading({
         <h1 className="text-ui-lg font-medium" role={failed ? "alert" : undefined}>
           {label}
         </h1>
-        <p className="text-ui-base text-foreground-subtle">
-          {intl.formatMessage({
-            id: failed
-              ? state.failedPhase === "starting_services"
-                ? "startup.global.servicesFailed"
-                : `startup.global.error.${errorCode}`
-              : "startup.global.help",
-          })}
+        <p className={failed ? "text-ui-base" : "text-ui-base text-foreground-subtle"}>
+          {intl.formatMessage({ id: startupHelpId(state) })}
         </p>
         {!failed && labelId === "startup.global.waiting" ? (
           <p className="text-ui-base">
@@ -123,6 +116,19 @@ export function GlobalDatabaseStartupLoading({
       </div>
     </RootStartupLoading>
   );
+}
+
+function startupHelpId(state: DatabaseStartupState | null): string {
+  if (state?.phase !== "failed") return "startup.global.help";
+  if (state.failedPhase === "starting_services") return "startup.global.servicesFailed";
+  // 官方版和 CE 的索引账本可能不同，不能把未知迁移一概归因于会话库升级或损坏。
+  if (state.failedPhase === "preparing_host_storage") {
+    if (state.errorCode === "corrupt") return "startup.global.error.tasksIndexCorrupt";
+    if (state.errorCode === "schema_too_new") return "startup.global.error.tasksIndexIncompatible";
+  }
+  if (state.failedPhase === "preparing_session_storage" && state.errorCode === "schema_too_new")
+    return "startup.global.error.sessionIncompatible";
+  return `startup.global.error.${state.errorCode ?? "sql_failed"}`;
 }
 
 /** 迁移提示覆盖本次准备；最后一个库之前不展示保存/收尾，避免跨库倒序。 */

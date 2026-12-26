@@ -74,6 +74,25 @@ export async function assertZodBundleIdentity(metafile, { workingDirectory, expe
   }
 }
 
+// PAC 在 ESM 中按 import.meta.resolve 找 WASM，单文件 CJS / SEA 没有这个解析环境。
+// 保持惰性加载和原始字节；依赖改了入口写法时必须重新验收，不能静默打出不可用的代理。
+export const pacWasmPlugin = {
+  name: "zcode-pac-wasm",
+  setup(builder) {
+    builder.onLoad({ filter: /[/\\]pac-proxy-agent[/\\]dist[/\\]index\.js$/ }, async ({ path }) => {
+      const source = await readFile(path, "utf8");
+      if (!source.includes("quickjs-wasi")) return;
+      const load = "readFile(new URL(import.meta.resolve('quickjs-wasi/quickjs.wasm')))";
+      if (!source.includes(load)) throw new Error(`Unknown PAC WASM loader: ${path}`);
+      return { contents: source.replace(load, 'require("quickjs-wasi/quickjs.wasm")') };
+    });
+    builder.onLoad({ filter: /[/\\]quickjs-wasi[/\\]quickjs\.wasm$/ }, async ({ path }) => ({
+      contents: await readFile(path),
+      loader: "binary",
+    }));
+  },
+};
+
 export function createZodDedupePlugin({ expectedV4Version }) {
   return {
     name: "zcode-zod-dedupe",
@@ -145,13 +164,16 @@ export const resolveBuildAliases = ({
   "@zcode/shared/mcp": resolve(rootDirectory, "../../packages/shared/src/mcp.ts"),
   // Modified by ZCode:F5 mcp-ui 消费侧：MCP Apps 的 contract/instance/sampling 独立入口，
   // agent bundle（core app-tools、bootstrap session-facade 等）直接 import 该子路径。
-  "@zcode/shared/mcp-apps": resolve(
-    rootDirectory,
-    "../../packages/shared/src/mcp-apps/index.ts",
-  ),
+  "@zcode/shared/mcp-apps": resolve(rootDirectory, "../../packages/shared/src/mcp-apps/index.ts"),
   "@zcode/shared/runtime-tool-runtime": resolve(
     rootDirectory,
     "../../packages/shared/src/runtime-tool-runtime.ts",
+  ),
+  // 凭据 v2：CLI 侧的凭据读写走 shared 的 credential-security 独立入口（v2 密文、v1 就地迁移、
+  // 密钥来源判定）。esbuild alias 按前缀改写，不精确声明会被拼成 `src/index.ts/credential-security`。
+  "@zcode/shared/credential-security": resolve(
+    rootDirectory,
+    "../../packages/shared/src/credential-security/module.ts",
   ),
   // esbuild alias 按前缀改写导入路径。所有 shared subpath 必须在通用入口前精确声明，
   // 否则会被错误解析为 `src/index.ts/<subpath>` 并让 Desktop agent/SEA 打包失败。
@@ -209,6 +231,14 @@ export const resolveBuildAliases = ({
     rootDirectory,
     "../../packages/shared/src/mcpDisabledTools.ts",
   ),
+  "@zcode/shared/gitReadPolicy": resolve(
+    rootDirectory,
+    "../../packages/shared/src/gitReadPolicy.ts",
+  ),
+  "@zcode/shared/skill-path-policy": resolve(
+    rootDirectory,
+    "../../packages/shared/src/skill-path-policy.ts",
+  ),
   "@zcode/shared/zcodeEndpoint": resolve(
     rootDirectory,
     "../../packages/shared/src/zcodeEndpoint.ts",
@@ -248,6 +278,8 @@ export const buildCli = async ({
     bundle: true,
     define: {
       __CLI_VERSION__: JSON.stringify(cliVersion),
+      // 共享签发客户端读取 ZCODE_VERSION；只注入 CLI 自身常量会让发布包上报 0.0.0-dev。
+      __ZCODE_VERSION__: JSON.stringify(cliVersion),
     },
     entryPoints: [resolve(cliDirectory, "src/main.ts")],
     // Ink 7 and yoga-layout use top-level await, so the CJS CLI bundle loads the TUI
@@ -267,7 +299,10 @@ export const buildCli = async ({
     logLevel: "info",
     minify,
     metafile: true,
-    plugins: [createZodDedupePlugin({ expectedV4Version: await readZodBuildVersion() })],
+    plugins: [
+      pacWasmPlugin,
+      createZodDedupePlugin({ expectedV4Version: await readZodBuildVersion() }),
+    ],
     outfile,
     platform: "node",
     sourcemap,

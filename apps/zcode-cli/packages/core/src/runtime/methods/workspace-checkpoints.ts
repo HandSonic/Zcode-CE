@@ -1,3 +1,4 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 prompt 快照（system 字节稳定）。
 import {
   CoreErrorType,
   RewindScope,
@@ -32,6 +33,7 @@ import {
   resolveForkHistoryEndIndex,
 } from "./session-fork.js";
 import { forkWorkspaceAtMessage, restoreWorkspaceCheckpointFiles } from "./workspace-fork.js";
+import { readRuntimeSession } from "../helpers/session-ownership.js";
 import type {
   WorkspaceRewindRestoredFile,
   WorkspaceForkResult,
@@ -190,7 +192,7 @@ export async function forkWorkspaceFromCheckpoint(
     );
   }
 
-  const parentSession = await this.sessionStore.getSession(this.sessionId);
+  const parentSession = await readRuntimeSession(this);
   if (!parentSession) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: {
@@ -233,6 +235,7 @@ export async function forkWorkspaceFromCheckpoint(
   const forkedSessionId = await createForkedSession(this, {
     forkedSessionId: options.forkedSessionId,
     parentSession,
+    traceContext,
   });
 
   const forkHistoryEndIndex = resolveForkHistoryEndIndex(forkSourceMessages, targetIndex, false);

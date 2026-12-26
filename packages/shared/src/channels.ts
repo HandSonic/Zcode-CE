@@ -147,6 +147,8 @@ export const ServiceChannels = {
   OnboardingRecord: "onboarding-record",
   /** 工作区注册表（M1.3）：可见工作区集合的唯一真相源，只读面 */
   WorkspaceRegistry: "workspace-registry",
+  /** 工作区删除与数据清理（measure / purge / removeFromList） */
+  WorkspaceMaintenance: "workspace-maintenance",
   /** Bots 远程聊天控制服务（IM 机器人渠道） */
   Bots: "bots",
 } as const;
@@ -169,6 +171,8 @@ export const PlatformChannels = {
   PluginSandboxOwnerWebContentsId: "zcode:plugin-sandbox-owner-web-contents-id",
   /** 打开系统目录选择框 */
   SelectDirectory: "zcode:select-directory",
+  /** 打开系统目录选择框（多选）；取消时返回空数组 */
+  SelectDirectories: "zcode:select-directories",
   /** 打开系统文件选择框 */
   SelectFile: "zcode:select-file",
   /** 打开系统多文件选择框 */
@@ -181,6 +185,8 @@ export const PlatformChannels = {
   PrintToPdf: "zcode:print-to-pdf",
   /** Main → Renderer：转发远程连接过程日志 */
   RemoteConnectionLog: "zcode:remote-connection-log",
+  /** Main → Renderer：远端常驻 daemon 的连接状态变化（重连中/已恢复/需重建/已断开） */
+  RemoteDaemonStatusChanged: "zcode:remote-daemon-status-changed",
   /** Main → Renderer：远程 workspace session 已关闭 */
   RemoteSessionClosed: "zcode:remote-session-closed",
   /** 检查目录是否已在其他窗口打开，如果是则激活该窗口 */
@@ -213,15 +219,12 @@ export const PlatformChannels = {
   WebServiceStart: "webService:start",
   WebServiceStop: "webService:stop",
   WebServiceConnectionInfo: "webService:connectionInfo",
-  /** Main → Renderer：探活结论变化时的广播（入口据此回显，**不轮询**）。 */
+  /** Main → Renderer：探活变化、断开或轮换成功后广播无令牌状态，通知窗口重读。 */
   WebServiceChanged: "webService:changed",
   /**
    * 连接面（谁连着）三条通道（spec §6.4）。读一条、写两条。
    *
-   * 与上面五条的差别：那五条描述的是服务面（进程/监听/端口/令牌），
-   * 这三条描述的是连接面（哪些客户端连在这个服务上）。spec §3.5 把两面分给不同渲染面
-   * （Web 面板只看连接面，桌面面板两面都有），所以通道也分开 —— 合成一条会让
-   * "Web 面板不提供令牌轮换"这条决策失去可断言的边界。
+   * 桌面面板列出当前连接，不保存设备档案。浏览器不提供管理面板。
    *
    * 令牌不变式对本组同样成立：WebServiceConnections 的载荷是服务端连接清单，
    * 不含令牌；main 侧为了请求服务端会在进程内部带上令牌，但它不跨 IPC 边界。
@@ -232,7 +235,7 @@ export const PlatformChannels = {
   /**
    * Renderer → Main：轮换服务端令牌（spec §6.4 的桌面面板专属写动作，决策④）。
    *
-   * 轮换会让所有已连设备立即失效，所以它只由桌面面板触发；Web 面板不暴露该入口。
+   * 只替换并重载文件令牌，不会断开已有连接。
    */
   WebServiceRotateToken: "webService:rotateToken",
   /** Renderer → Main：从用户目录加载 CLI MCP 配置 */
@@ -243,8 +246,8 @@ export const PlatformChannels = {
   Log: "zcode:log",
   /** Renderer → Main：同步当前窗口所有 tab 的 workspace 路径 */
   SyncWindowTabs: "zcode:sync-window-tabs",
-  /** Renderer → Main：同步当前窗口的未读 task 数 */
-  SyncWindowUnreadCount: "zcode:sync-window-unread-count",
+  /** Renderer → Main：替换当前窗口的未读任务键集合 */
+  SyncWindowUnreadTasks: "zcode:sync-window-unread-tasks",
   /** Renderer → Main：当前窗口 active task，只更新 Main 的临时焦点映射。 */
   SyncActiveTaskSession: "zcode:sync-active-task-session",
   /** Renderer → Main：同步 main 进程需即时感知的应用设置 */
@@ -253,8 +256,6 @@ export const PlatformChannels = {
   SetShortcutRecordingActive: "zcode:set-shortcut-recording-active",
   /** Main → Renderer：聚焦到指定 workspace 路径的 tab */
   FocusTab: "zcode:focus-tab",
-  /** Main → Renderer：菜单触发新建 tab */
-  NewTab: "zcode:new-tab",
   /** Main → Renderer：菜单或快捷键请求关闭当前上下文 */
   CloseActiveContextRequest: "zcode:close-active-context-request",
   /** Main → Renderer：内置 webview 请求打开新的浏览器 tab */
@@ -265,6 +266,11 @@ export const PlatformChannels = {
   EmbeddedBrowserPermissionResolve: "zcode:embedded-browser-permission-resolve",
   /** Main → Renderer：agent 首次 browser 命令建好受控 view，通知 renderer 自动开 browser-use tab */
   BrowserViewReady: "zcode:browser-view-ready",
+  /**
+   * Main → Renderer：guest 内发生了下载（`will-download`）。
+   * loadURL 遇到下载响应会以 ERR_FAILED 拒绝，renderer 靠这一帧区分「网络失败」与「下载」。
+   */
+  BrowserViewDownloadStarted: "zcode:browser-view-download-started",
   /** Main → Renderer：agent 正在操作某个 browser-use tab，renderer 临时显示状态图标 */
   BrowserViewOperation: "zcode:browser-view-operation",
   /** Main → Renderer：browser visibility capability 显示/隐藏 IAB 右侧面板 */
@@ -307,7 +313,6 @@ export const PlatformChannels = {
   GetResourceUsageSnapshot: "zcode:get-resource-usage-snapshot",
   SetResourceUsageSamplingActive: "zcode:set-resource-usage-sampling-active",
   /** 打开资源管理器窗口（其他窗口触发） */
-  OpenResourceManager: "zcode:open-resource-manager",
   /** 资源管理器「存储」tab：开始扫描本机 .zcode 占用（main 持有 StorageService，Worker 线程遍历） */
   StorageStartScan: "zcode:storage-start-scan",
   /** 资源管理器「存储」tab：取消扫描 */
@@ -454,10 +459,15 @@ export const PlatformChannels = {
   GetInstalledEditors: "zcode:get-installed-editors",
   /** Renderer → Main：按 bundle id 获取系统应用图标 */
   GetApplicationIcon: "zcode:get-application-icon",
+  /** Renderer → Main：枚举本机文件关联应用（「打开方式」） */
+  GetFileApplications: "zcode:get-file-applications",
+  /** Renderer → Main：用指定系统关联应用打开本机文件 */
+  OpenFileWithApplication: "zcode:open-file-with-application",
   /** Renderer → Main：用指定编辑器打开路径 */
   OpenInEditor: "zcode:open-in-editor",
   /** Renderer → Main：执行桌面窗口级命令 */
   ExecuteDesktopCommand: "zcode:execute-desktop-command",
+  ChangeDataBaseDir: "zcode:change-data-base-dir",
   /** Renderer → Main：同步应用菜单语言，用于重建原生菜单 */
   SetApplicationLocale: "zcode:set-application-locale",
   /** Renderer → Main：同步标题栏亮暗色，用于原生窗口控制按钮配色 */
@@ -569,6 +579,8 @@ export const HostMessageTypes = {
   CancelRemoteWorkspaceConnect: "cancel-remote-workspace-connect",
   /** main → window Host：为 logical session 绑定 canonical workspace 身份 */
   BindRemoteWorkspaceContext: "bind-remote-workspace-context",
+  /** main → window Host：daemon re-attach 完成（成功/失败），Host 据此决定 recovered 还是 needs-rebuild */
+  RemoteDaemonReattachResult: "remote-daemon-reattach-result",
   /** main → window Host：释放一个远程 logical session */
   DisposeRemoteWorkspaceSession: "dispose-remote-workspace-session",
   /** main → host：复用现有服务，对新的 RPC MessagePort 暴露服务 */
@@ -629,6 +641,10 @@ export const HostResponseTypes = {
   DatabaseStartupState: "database-startup-state",
   /** window Host → main：按 requestId 上报远程连接过程日志 */
   RemoteWorkspaceConnectionLog: "remote-workspace-connection-log",
+  /** window Host → main：远端常驻 daemon 连接状态变化（main 再转发到对应窗口） */
+  RemoteDaemonStatusChanged: "remote-daemon-status-changed",
+  /** window Host → main：请求把 daemon 重连后的新连接重新挂到窗口（main 回复 ReattachResult） */
+  RemoteDaemonReattachRequest: "remote-daemon-reattach-request",
   /** window Host → main：远程 logical session 已建立 */
   RemoteWorkspaceConnected: "remote-workspace-connected",
   /** window Host → main：远程 logical session 建立失败 */
@@ -639,13 +655,8 @@ export const HostResponseTypes = {
   Log: "log",
   /** host 内拉起新的 agent 子进程 */
   AgentProcessSpawned: "agent-process-spawned",
-  /** host 内 agent runtime 首次通过模型执行门禁 */
-  AgentProcessReady: "agent-process-ready",
   /** host 内的 agent 子进程退出 */
   AgentProcessExited: "agent-process-exited",
-  /** host 内的 agent 子进程启动失败 */
-  AgentProcessError: "agent-process-error",
-  AgentProcessException: "agent-process-exception",
   /** host → main：CLI 进程内自采样的 CPU / RSS */
   AgentResourceSample: "agent-resource-sample",
   /** host → main：Host 进程自身每 60 秒自采的 CPU / RSS / heap（资源遥测 host 角色的 heap 来源） */
@@ -728,6 +739,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.SelectDirectory]: {
     request: void;
     response: string | null;
+  };
+  [PlatformChannels.SelectDirectories]: {
+    request: void;
+    response: string[];
   };
   [PlatformChannels.SelectFile]: {
     request: void;
@@ -821,8 +836,8 @@ export interface PlatformChannelMap {
     request: { level: "info" | "warn" | "error"; args: unknown[] };
     response: void;
   };
-  [PlatformChannels.SyncWindowUnreadCount]: {
-    request: number;
+  [PlatformChannels.SyncWindowUnreadTasks]: {
+    request: readonly string[];
     response: void;
   };
   [PlatformChannels.SyncAppSettings]: {
@@ -889,6 +904,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.ResetEmbeddedBrowserSitePermission]: {
     request: EmbeddedBrowserSitePermissionResetRequest;
     response: EmbeddedBrowserSitePermissionsSnapshot;
+  };
+  [PlatformChannels.BrowserViewDownloadStarted]: {
+    request: { webContentsId: number; urls: string[] };
+    response: void;
   };
   [PlatformChannels.BrowserViewReady]: {
     request: {
@@ -1189,6 +1208,17 @@ export interface PlatformChannelMap {
     request: void;
     response: EditorInfo[];
   };
+  [PlatformChannels.GetFileApplications]: {
+    request: import("./platform.js").FileApplicationTarget;
+    response: import("./platform.js").FileApplicationInfo[];
+  };
+  [PlatformChannels.OpenFileWithApplication]: {
+    request: {
+      applicationId: string;
+      target: import("./platform.js").FileApplicationTarget;
+    };
+    response: { success: boolean; error?: string };
+  };
   [PlatformChannels.GetApplicationIcon]: {
     request: string | import("./platform.js").ApplicationIconRequest;
     response: import("./platform.js").ApplicationIconInfo | null;
@@ -1199,6 +1229,10 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.CloseActiveContextRequest]: {
     request: void;
+    response: void;
+  };
+  [PlatformChannels.ChangeDataBaseDir]: {
+    request: string;
     response: void;
   };
   [PlatformChannels.ExecuteDesktopCommand]: {

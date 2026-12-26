@@ -1,5 +1,8 @@
 // Session Store Port：为会话输入、消息和投影提供稳定的存储边界。
 // ============================================================
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入 assistant 内容块的
+// 可选 `blockIndex` 与读边界排序（`orderAssistantBlockParts` 等）；旧数据无该字段时保持物理序。
+// Modified by ZCode: 对齐 82a618d4 的可选持久终态和所属项目；删除预检只读。
 
 import type {
   MessageId,
@@ -19,6 +22,7 @@ import type {
   CompactTimelineStatus,
   CompactTrigger,
 } from "../compact/index.js";
+import { isBlockIndex, sortByCompleteIndex } from "../model/index.js";
 import type {
   ModelId,
   ModelProviderId,
@@ -45,6 +49,8 @@ export type SessionTaskType = (typeof SESSION_TASK_TYPES)[number];
 export const SESSION_TITLE_SOURCES = ["default", "first_input", "generated", "custom"] as const;
 export type SessionTitleSource = (typeof SESSION_TITLE_SOURCES)[number];
 
+export type SessionLastOutcome = "completed" | "error" | "interrupted";
+
 export const MESSAGE_VISIBILITIES = ["user-visible", "model-only"] as const;
 export type MessageVisibility = (typeof MESSAGE_VISIBILITIES)[number];
 
@@ -59,6 +65,9 @@ export const SYNTHETIC_USER_MESSAGE_SOURCES = [
   "subagent",
   "subagent_message",
   "todo_reminder",
+  // ToolSearch 的目录变化公告：模型可见、UI/transcript 隐藏。与提醒源同名，
+  // 冷恢复按 part.metadata.runtimeMessage 里的增量事实重建文案。
+  "tool_search_announcement",
   // 中枢直接启动已保存工作流时落的那条 user 消息的来源。
   // 它虽是 synthetic（GUI 用元数据画启动卡而非显示文本），语义上却是用户真实动作：
   // origin=real_user、kind=user_prompt，与其余「运行时注入的提醒」类来源不同档。
@@ -145,6 +154,8 @@ export interface SessionInfo {
   id: SessionId;
   projectID: ProjectId;
   workspaceID?: WorkspaceId;
+  /** 首次持久化时的所属项目；旧行缺省，directory 仍是执行目录。 */
+  ownerProjectPath?: string;
   parentID?: SessionId;
   traceID?: TraceId;
   taskType: SessionTaskType;
@@ -155,6 +166,8 @@ export interface SessionInfo {
   titleSource?: SessionTitleSource;
   titleMessageID?: MessageId;
   version: string;
+  /** CLI 最后一次明确的轮次结果。缺省不等于成功，也不代表运行中。 */
+  lastOutcome?: SessionLastOutcome;
   shareURL?: string;
   summaryAdditions?: number;
   summaryDeletions?: number;
@@ -175,6 +188,8 @@ export interface CreateSessionInput {
   id: SessionId;
   projectID: ProjectId;
   workspaceID?: WorkspaceId;
+  /** 由运行时证明的项目路径；重复写入不得更改或补齐已有行。 */
+  ownerProjectPath?: string;
   parentID?: SessionId;
   traceID?: TraceId;
   taskType?: SessionTaskType;
@@ -246,6 +261,7 @@ export interface ForkCommitBundle {
 
 export interface UpdateSessionInput {
   id: SessionId;
+  lastOutcome?: SessionLastOutcome;
   directory?: string;
   path?: string | null;
   timeUpdated?: number;
@@ -295,14 +311,30 @@ export interface SessionRevert {
 
 export interface ListSessionsInput {
   projectID?: ProjectId;
-  /** undefined = 不按 identity 过滤；null = 仅本地/legacy 空 identity；字符串 = 精确 workspace identity。 */
+  /** null 仅 SQL NULL，字符串精确匹配；省略时有项目只取本地，无项目则不按身份过滤。 */
   workspaceID?: WorkspaceId | null;
+  /** 所属项目精确匹配；只有旧空归属行才使用原目录或已证明的工作树目录。 */
+  ownerProjectPath?: string;
+  legacyDirectories?: readonly string[];
+  /** 独立的执行目录条件，不替代所属项目。 */
   directory?: string;
   path?: string;
   roots?: boolean;
   taskTypes?: SessionTaskType[];
   includeArchived?: boolean;
   limit?: number;
+}
+
+/** 同一读快照的预检事实，不授予恢复或删除权限。删除凭据使用自己的归属字段。 */
+export interface SessionDeletionState {
+  status: "present" | "softDeleted" | "deleting" | "deleted";
+  directory: string;
+  ownerProjectPath?: string;
+  workspaceID?: WorkspaceId;
+  archived: boolean;
+  updatedAt?: number;
+  /** 只有 false 表示已查且空闲；本进程中的运行和待执行状态由运行时另行检查。 */
+  busy: boolean | "unchecked";
 }
 
 export interface ClaimLegacySessionWorkspaceInput {
@@ -425,6 +457,8 @@ export interface TextPart {
   text: string;
   synthetic?: boolean;
   ignored?: boolean;
+  /** assistant 块到达序号；旧记录缺失。规格见上游 v3.18.2 docs/design/v2/model/assistant-block-order.md。 */
+  blockIndex?: number;
   time?: {
     start: number;
     end?: number;
@@ -438,6 +472,8 @@ export interface ReasoningPart {
   messageID: MessageId;
   type: "reasoning";
   text: string;
+  /** assistant 块到达序号；不放进 metadata，因为 metadata 会原样变成 providerOptions。 */
+  blockIndex?: number;
   metadata?: Record<string, unknown>;
   time: {
     start: number;
@@ -481,6 +517,11 @@ export interface AttachmentStorageMetadata {
   storageKind?: "inline" | "artifact" | "local_ref" | "remote_ref" | "metadata_only";
   artifactUri?: string;
   originalUrl?: string;
+  /**
+   * 已发给模型的「按本地路径引用」说明原文。冷恢复时直接还原它，而不是重新读取文件或推测降级原因 ——
+   * 否则恢复出的历史前缀会与原始请求不同（附件错乱，上游 3.16.2 X4）。
+   */
+  pathReferenceText?: string;
   recoverability?: "provider_ready" | "rebuildable" | "preview_only" | "metadata_only" | "missing";
   preview?: {
     text?: string;
@@ -754,8 +795,16 @@ export interface ToolPart {
   messageID: MessageId;
   type: "tool";
   callID: string;
+  /** 服务端工具不交给本地调度。输出只存一份，按编码从 state.output / error 恢复。 */
+  providerExecuted?: true;
+  providerResult?: { encoding: "text" | "json"; blockIndex?: number };
   /** 同一 assistant 内本地工具的声明序号；旧记录可缺失，不能用落盘顺序代替。 */
   declarationIndex?: number;
+  /**
+   * assistant 块到达序号，与 text / reasoning part 共用；重试新建的 part 沿用同一序号。
+   * 每次写入都必须带上：savePart 的冲突更新整体替换 data，漏写一次这条消息就静默按旧数据排序。
+   */
+  blockIndex?: number;
   tool: string;
   state: ToolState;
   metadata?: Record<string, unknown>;
@@ -775,6 +824,62 @@ export type MessagePart =
   | SnapshotPart
   | PatchPart
   | ToolPart;
+
+// ============================================================
+// assistant 内容块顺序（blockIndex）
+// ============================================================
+// 一次模型响应里的 reasoning / text / tool 块按到达顺序保存到 part 的顶层 blockIndex（可选，旧记录缺失）。
+// 库、runtime、请求投影三层用同一个 isBlockIndex 判定「有序」，三层结论才一致（定义在 model/index.ts）。
+// 设计依据：上游 zai-org/ZCode v3.18.2 的 apps/zcode-cli/docs/design/v2/model/assistant-block-order.md；
+// 本仓库按需分步移植，全文规格尚未落地，落地进度见交付记录。
+
+/** 参与 assistant 块顺序的 part：reasoning、text、tool。其他 part（step-start、file、snapshot…）不参与。 */
+export type AssistantBlockPart = TextPart | ReasoningPart | ToolPart;
+
+// 类型谓词只按 part 类型判断，供下面的筛选与重排共用。
+function isBlockTypePart(part: MessagePart): part is AssistantBlockPart {
+  return part.type === "reasoning" || part.type === "text" || part.type === "tool";
+}
+
+/** 是否参与 assistant 块顺序。 */
+export function isAssistantBlockPart(part: MessagePart): boolean {
+  return isBlockTypePart(part);
+}
+
+/** 参与 assistant 块顺序的 part，保持原顺序。 */
+export function assistantBlockParts(parts: readonly MessagePart[]): AssistantBlockPart[] {
+  return parts.filter(isBlockTypePart);
+}
+
+/**
+ * 有序 assistant 消息：至少有一个块 part，且所有块 part 的 blockIndex 都合法（isBlockIndex）。
+ * 不满足时整条消息按旧数据处理，不存在「部分有序」。要求至少一个块 part：没有块 part 的旧消息
+ * 留在旧路径，空消息的处理不变。
+ */
+export function hasOrderedAssistantBlocks(parts: readonly MessagePart[]): boolean {
+  const blockParts = assistantBlockParts(parts);
+  return blockParts.length > 0 && blockParts.every((part) => isBlockIndex(part.blockIndex));
+}
+
+/**
+ * 有序 assistant 消息的块 part 按 blockIndex 稳定排序，消费方拿到流顺序，而不是写库顺序
+ * （只读工具在流中写库，reasoning / text 在流结束后写库）。
+ * - 只在块 part 占用的位置之间重排；step-start、step-finish、file 等其他 part 的位置不变。
+ * - 序号相同时保持物理顺序；旧消息、混合消息（有一个块缺序号）整条保持物理顺序。
+ * 读边界（session-store repository 的 messages() / messageWithParts()）必须调用它，
+ * 否则冷恢复、V4 投影与 fork 都会拿到写库顺序。
+ */
+export function orderAssistantBlockParts(
+  info: Pick<MessageInfo, "role">,
+  parts: MessagePart[],
+): MessagePart[] {
+  if (info.role !== "assistant") return parts;
+  // 块 part 只筛一次，判定与排序共用；有块缺合法序号（旧消息、混合消息）时保持物理顺序。
+  const blockParts = sortByCompleteIndex(assistantBlockParts(parts), (part) => part.blockIndex);
+  if (!blockParts) return parts;
+  let next = 0;
+  return parts.map((part) => (isAssistantBlockPart(part) ? blockParts[next++]! : part));
+}
 
 export interface MessageWithParts {
   info: MessageInfo;
@@ -808,6 +913,8 @@ export const SESSION_ENTRY_USER_INPUT_AUTO_RESOLUTION =
   "runtime/user_input_auto_resolution" as const;
 export const SESSION_ENTRY_WORKSPACE_CHECKPOINT = "runtime/workspace_checkpoint" as const;
 export const SESSION_ENTRY_WORKSPACE_FILE_REWIND = "runtime/workspace_file_rewind" as const;
+/** 主会话发出的 system 与它对应的模型；不含工具定义（工具在会话中途会变）。 */
+export const SESSION_ENTRY_PROMPT_SNAPSHOT = "runtime/prompt_snapshot" as const;
 
 export const SESSION_ENTRY_TYPES = [
   SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
@@ -817,6 +924,7 @@ export const SESSION_ENTRY_TYPES = [
   SESSION_ENTRY_USER_INPUT_AUTO_RESOLUTION,
   SESSION_ENTRY_WORKSPACE_CHECKPOINT,
   SESSION_ENTRY_WORKSPACE_FILE_REWIND,
+  SESSION_ENTRY_PROMPT_SNAPSHOT,
 ] as const;
 
 export type SessionEntryType = (typeof SESSION_ENTRY_TYPES)[number];
@@ -1100,9 +1208,19 @@ export interface SessionStorePort {
   updateSession(input: UpdateSessionInput): Promise<SessionInfo>;
   getSession(sessionID: SessionId): Promise<SessionInfo | null>;
   listSessions(input?: ListSessionsInput): Promise<SessionInfo[]>;
+  /** 缺失返回 null。即使会话行已清除，仍能查到独立删除凭据。 */
+  getSessionDeletionState?(
+    sessionID: SessionId,
+    options?: { skipActivity?: boolean },
+  ): Promise<SessionDeletionState | null>;
+  /** 只返回同身份、无删除标记的空归属目录；调用方核验后才能传入 legacyDirectories。 */
+  listLegacySessionDirectories?(
+    workspaceID: WorkspaceId | null | undefined,
+    ownerProjectPath?: string,
+  ): Promise<string[]>;
   /**
    * 用 host task-index allowlist 为旧远端 session 补写 workspace identity。
-   * 实现必须同时校验 id、directory 与 workspace_id is null，禁止覆盖已有 identity。
+   * 实现必须校验 id、directory、空归属、空身份且未删除，禁止覆盖已有 identity。
    */
   claimLegacySessionWorkspace?(input: ClaimLegacySessionWorkspaceInput): Promise<number>;
   /**

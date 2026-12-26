@@ -47,6 +47,12 @@ export default defineConfig({
     // 外部依赖、交给 Node 原生加载，不引入新的 require shim 机制。
     "yazl",
     "yauzl",
+    // 飞书和 Lark 长连接由部署环境提供 SDK。外置以免内联 qs 的 CJS util.inspect。
+    "@larksuiteoapi/node-sdk",
+    // services 的 workspaceFileIgnore 引入 CJS 包 ignore（require("fs")/require("path")）；
+    // 内联进 ESM bundle 会落到同一个 __require 兜底，distEntrypoints 测试会因此变红。
+    // 与 yazl/yauzl 同处理：保留为外部依赖，交给 Node 原生加载。
+    "ignore",
     "@lydell/node-pty-darwin-arm64",
     "@lydell/node-pty-darwin-x64",
     "@lydell/node-pty-linux-arm64",

@@ -1,3 +1,6 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入本波数据完整性与
+// 内容块顺序修复（会话行逐行降级 / blockIndex / 迁移 0023–0026 / schema_too_new 守卫）。
+// Modified by ZCode: assistant 历史和原生工具重放统一由 assistant-history 投影。
 // ============================================================
 // Vercel AI SDK protocol transforms
 // ============================================================
@@ -13,7 +16,11 @@ import {
   type ModelMessageContentBlock,
 } from "@zcode/contracts";
 import { AiSdkModelAdapterError } from "./errors.js";
-import { providerOptionsForReasoningBlock } from "./anthropic-reasoning-metadata.js";
+import {
+  type AssistantHistoryOptions,
+  projectToolNameForProvider,
+  toAiSdkAssistantContent,
+} from "./assistant-history.js";
 import {
   shouldTextifyStructuredToolResults,
   toStructuredToolResultText,
@@ -24,24 +31,17 @@ import {
 import { dataUrlToDataContent, unsupportedInputMediaText } from "./media-transform-policy.js";
 import { normalizeOpenAiCompatibleSystemMessages } from "./system-message-compat.js";
 
-export interface AiSdkMessageTransformOptions {
-  apiFormat?: string;
-  providerOptions?: Record<string, unknown>;
-  providerKind?: "openai" | "anthropic" | "openai-compatible" | "gateway" | "custom";
+export interface AiSdkMessageTransformOptions extends AssistantHistoryOptions {
+  /** native 模式的请求级开关：只有它开启时 tool_reference 才能编码成 provider 引用块。 */
+  toolSearchEnabled?: boolean;
   stripMedia?: boolean;
   inputFormat?: ModelInputFormat;
 }
 
-type AiSdkAssistantMessage = Extract<AiSdkModelMessage, { role: "assistant" }>;
-type AiSdkAssistantContent = AiSdkAssistantMessage["content"];
-type AiSdkAssistantContentPart = Extract<AiSdkAssistantContent, unknown[]>[number];
 type AiSdkToolResultOutput = ToolResultPart["output"];
 type AiSdkProviderOptions = NonNullable<
   Extract<AiSdkModelMessage, { role: "system" }>["providerOptions"]
 >;
-type AiSdkAssistantTransformOptions = AiSdkMessageTransformOptions & {
-  stripOpenAiResponsesStoredReasoning?: boolean;
-};
 
 export function toAiSdkMessages(
   messages: ModelInputMessage[],
@@ -51,8 +51,6 @@ export function toAiSdkMessages(
     options.providerKind === "openai-compatible"
       ? normalizeOpenAiCompatibleSystemMessages(messages)
       : messages;
-  const shouldStripOpenAiResponsesStoredReasoning =
-    shouldStripStoredReasoningForOpenAiResponsesStatelessReplay(options);
 
   const transformedMessages: AiSdkModelMessage[] = [];
   let pendingToolMediaParts: Extract<AiSdkUserContent, unknown[]> = [];
@@ -63,9 +61,11 @@ export function toAiSdkMessages(
     pendingToolMediaParts = [];
   };
 
+  let providerCallIds: Set<string> | undefined;
   for (const message of normalizedMessages) {
     if (message.role !== "tool") {
       flushPendingToolMedia();
+      providerCallIds?.clear();
     }
 
     switch (message.role) {
@@ -86,18 +86,22 @@ export function toAiSdkMessages(
         break;
 
       case "assistant": {
+        for (const call of message.toolCalls ?? []) {
+          if (call.providerExecuted) (providerCallIds ??= new Set()).add(call.id);
+        }
+        const content = toAiSdkAssistantContent(message, options);
+        if (!content.length && providerCallIds?.size) break;
         transformedMessages.push({
           role: "assistant",
-          content: toAiSdkAssistantContent(message.content, message.toolCalls, {
-            ...options,
-            stripOpenAiResponsesStoredReasoning: shouldStripOpenAiResponsesStoredReasoning,
-          }),
+          content,
           ...providerOptionsForCacheControl(message.cacheControl),
         });
         break;
       }
 
       case "tool": {
+        // 旧历史若额外附有服务端调用的本地回复，不能把它变成悬空结果；ID 仅限本轮。
+        if (message.toolCallId && providerCallIds?.has(message.toolCallId)) break;
         if (!message.toolCallId || message.toolName === undefined) {
           throw new AiSdkModelAdapterError(
             ModelErrorCode.InvalidModelRequest,
@@ -123,6 +127,7 @@ export function toAiSdkMessages(
             ? toToolResultMediaUserParts(message.content, {
                 ...options,
                 toolName,
+                toolCallId: message.toolCallId,
               })
             : [];
         transformedMessages.push({
@@ -168,15 +173,27 @@ function toAiSdkToolResultOutput(
 
   if (typeof content === "string") return { type: "text", value: content };
 
-  if (textifyStructuredContent) {
+  // 含工具引用的结果不能整段文本化：引用必须留在 content part 里交给 provider 展开，
+  // 否则服务端拿不到定义、模型看到的是工具名字符串。
+  const hasToolReferences = content.some((block) => block.type === "tool_reference");
+  if (textifyStructuredContent && !hasToolReferences) {
     return { type: "text", value: toStructuredToolResultText(content, options) };
   }
 
-  if (options.stripMedia) {
+  if (options.stripMedia && !hasToolReferences) {
     return { type: "text", value: modelMessageContentToText(content) };
   }
 
-  const value = content.flatMap((block) => contentBlockToAiSdkToolResultParts(block, options));
+  // 工具引用不是媒体：媒体降级不能把引用变成名字文本，否则服务端无法展开定义。
+  const value = content.flatMap((block) => {
+    if (block.type !== "tool_reference" && (textifyStructuredContent || options.stripMedia)) {
+      const text = textifyStructuredContent
+        ? toStructuredToolResultText([block], options)
+        : modelMessageContentToText([block]);
+      return text ? [{ type: "text" as const, text }] : [];
+    }
+    return contentBlockToAiSdkToolResultParts(block, options);
+  });
   return value.length > 0
     ? { type: "content", value }
     : { type: "text", value: modelMessageContentToText(content) };
@@ -193,39 +210,35 @@ function contentBlockToAiSdkToolResultParts(
     case "reasoning":
       return [];
 
-    case "image": {
-      const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
+    case "tool_reference":
+      // 引用块只对 Anthropic Messages 的延迟加载有意义；其他协议或关闭态下把它编码成
+      // 普通文本会静默改变模型看到的内容，所以这里明确失败而不是降级。
+      if (options.providerKind !== "anthropic" || !options.toolSearchEnabled) {
+        throw new AiSdkModelAdapterError(
+          ModelErrorCode.InvalidModelRequest,
+          "Tool references require active Anthropic ToolSearch",
+        );
       }
-      const data = dataUrlToDataContent(block.dataUrl);
+      return [
+        {
+          type: "custom",
+          providerOptions: { anthropic: { type: "tool-reference", toolName: block.toolName } },
+        },
+      ];
+
+    case "image":
+    case "video": {
+      const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
+      if (unsupportedText) return [{ type: "text", text: unsupportedText }];
+      // AI SDK tool result 没有 video 变体，视频统一由 tool-result-media-projection 后置投递。
+      if (block.type === "video") return [];
+      const data = dataUrlToDataContent(block);
       if (!data) {
         return [
           { type: "text", text: "ERROR: Image file is empty or corrupted. Inform the user." },
         ];
       }
-      return [{ type: "image-data", data: data.data, mediaType: block.mediaType }];
-    }
-
-    case "video": {
-      const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
-      }
-      // AI SDK tool result part 无 video 变体：视频媒体统一由 tool-result-media-projection
-      // 拆成后置 user part（toolResultHasVideoMedia 对含 video 的 tool result 在所有
-      // provider kind 上强制 textify），这里不产出内嵌 part。
-      return [];
+      return [{ type: "image-data", ...data }];
     }
 
     case "file": {
@@ -233,21 +246,13 @@ function contentBlockToAiSdkToolResultParts(
         return [{ type: "text", text: block.text }];
       }
       const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
-      }
-      const data = block.dataUrl ? dataUrlToDataContent(block.dataUrl) : undefined;
+      if (unsupportedText) return [{ type: "text", text: unsupportedText }];
+      const data = dataUrlToDataContent(block);
       if (data) {
         return [
           {
             type: "file-data",
-            data: data.data,
-            mediaType: block.mediaType,
+            ...data,
             ...(block.name ? { filename: block.name } : {}),
           },
         ];
@@ -258,129 +263,6 @@ function contentBlockToAiSdkToolResultParts(
     case "resource_link":
       return [{ type: "text", text: modelMessageContentToText([block]) }];
   }
-}
-
-function toAiSdkAssistantContent(
-  content: ModelMessageContent,
-  toolCalls: ModelInputMessage["toolCalls"],
-  options: AiSdkAssistantTransformOptions,
-): AiSdkAssistantContent {
-  const toolCallParts =
-    toolCalls?.map(
-      (toolCall): AiSdkAssistantContentPart => ({
-        type: "tool-call",
-        toolCallId: toolCall.id,
-        toolName: projectToolNameForProvider(toolCall.name, options),
-        input: toolCall.input,
-      }),
-    ) ?? [];
-
-  if (typeof content === "string" && toolCallParts.length === 0) {
-    return content;
-  }
-
-  const contentParts =
-    typeof content === "string"
-      ? content.length > 0
-        ? [{ type: "text" as const, text: content }]
-        : []
-      : content.flatMap((block) => contentBlockToAiSdkAssistantParts(block, options));
-
-  return [...contentParts, ...toolCallParts];
-}
-
-function contentBlockToAiSdkAssistantParts(
-  block: ModelMessageContentBlock,
-  options: AiSdkAssistantTransformOptions,
-): AiSdkAssistantContentPart[] {
-  switch (block.type) {
-    case "text":
-      return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
-
-    case "reasoning": {
-      if (
-        options.stripOpenAiResponsesStoredReasoning === true &&
-        hasOpenAiStoredReasoningItemId(block.providerOptions)
-      ) {
-        // 部分 Responses 兼容端点不支持无 previousResponseId 时回放 store=true 的
-        // reasoning item_reference；只在 Responses 无状态回放边界丢弃该引用，避免工具结果续轮变成 5xx。
-        return [];
-      }
-      // 没有正文和 provider 元数据的流式 reasoning 空壳会在历史回放时被
-      // Anthropic metadata 补全误认为有效 thinking；只在请求投影边界移除精确空壳。
-      if (block.text.length === 0 && Object.keys(block.providerOptions ?? {}).length === 0) {
-        return [];
-      }
-      const providerOptions = providerOptionsForReasoningBlock(block, options);
-
-      return [
-        {
-          type: "reasoning",
-          text: block.text,
-          ...providerOptions,
-        } as AiSdkAssistantContentPart,
-      ];
-    }
-
-    case "image":
-    case "video":
-    case "file":
-    case "resource_link": {
-      const text = modelMessageContentToText([block]);
-      return text.length > 0 ? [{ type: "text", text }] : [];
-    }
-  }
-}
-
-function shouldStripStoredReasoningForOpenAiResponsesStatelessReplay(
-  options: AiSdkMessageTransformOptions,
-): boolean {
-  if (options.providerKind !== "openai") return false;
-  if (resolveApiFormat(options) !== "openai-responses") return false;
-  const openaiOptions = objectRecord(options.providerOptions?.openai);
-  if (typeof openaiOptions.previousResponseId === "string") return false;
-  if (typeof openaiOptions.conversation === "string") return false;
-  if (openaiOptions.store === false) return false;
-  return true;
-}
-
-function resolveApiFormat(options: AiSdkMessageTransformOptions): string | undefined {
-  if (typeof options.apiFormat === "string") return options.apiFormat;
-  const apiFormat = options.providerOptions?.apiFormat;
-  return typeof apiFormat === "string" ? apiFormat : undefined;
-}
-
-function projectToolNameForProvider(
-  toolName: unknown,
-  options: AiSdkMessageTransformOptions,
-): string {
-  if (typeof toolName !== "string") {
-    throw new AiSdkModelAdapterError(
-      ModelErrorCode.InvalidModelRequest,
-      "Tool model messages require toolCallId and toolName",
-    );
-  }
-  if (toolName.trim().length > 0) return toolName;
-
-  const apiFormat = resolveApiFormat(options);
-  if (apiFormat !== undefined) {
-    return apiFormat === "anthropic-messages" ? toolName : "empty_tool_name";
-  }
-
-  // OpenAI-compatible wire 不可靠接受空 function name，但历史中的原始
-  // 名称仍需保留给 Anthropic 回放；占位值只在 provider 投影边界生成。
-  return options.providerKind === "anthropic" ? toolName : "empty_tool_name";
-}
-
-function hasOpenAiStoredReasoningItemId(providerOptions: unknown): boolean {
-  const openaiOptions = objectRecord(objectRecord(providerOptions).openai);
-  return typeof openaiOptions.itemId === "string" && openaiOptions.itemId.length > 0;
-}
-
-function objectRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 const EMPTY_USER_CONTENT_FALLBACK = "(no content)";
@@ -403,6 +285,12 @@ function contentBlockToAiSdkUserParts(
   options: AiSdkMessageTransformOptions,
 ): Extract<AiSdkUserContent, unknown[]> {
   switch (block.type) {
+    case "tool_reference":
+      throw new AiSdkModelAdapterError(
+        ModelErrorCode.InvalidModelRequest,
+        "Tool references must appear inside tool results",
+      );
+
     case "text":
       return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
 
@@ -414,15 +302,8 @@ function contentBlockToAiSdkUserParts(
         return [{ type: "text", text: modelMessageContentToText([block]) }];
       }
       const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
-      }
-      const data = dataUrlToDataContent(block.dataUrl);
+      if (unsupportedText) return [{ type: "text", text: unsupportedText }];
+      const data = dataUrlToDataContent(block);
       if (!data) {
         return [
           {
@@ -431,7 +312,7 @@ function contentBlockToAiSdkUserParts(
           },
         ];
       }
-      return [{ type: "image", image: data.data, mediaType: block.mediaType }];
+      return [{ type: "image", image: data.data, mediaType: data.mediaType }];
     }
 
     case "video": {
@@ -439,15 +320,8 @@ function contentBlockToAiSdkUserParts(
         return [{ type: "text", text: modelMessageContentToText([block]) }];
       }
       const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
-      }
-      const data = dataUrlToDataContent(block.dataUrl);
+      if (unsupportedText) return [{ type: "text", text: unsupportedText }];
+      const data = dataUrlToDataContent(block);
       if (!data) {
         return [
           {
@@ -458,7 +332,7 @@ function contentBlockToAiSdkUserParts(
       }
       // AI SDK 无 video part 类型；mediaType 为自由 string，video/* file part 由
       // patch 后的 @ai-sdk/openai-compatible / @ai-sdk/anthropic 转成 video_url / video block。
-      return [{ type: "file", data: data.data, mediaType: block.mediaType }];
+      return [{ type: "file", ...data }];
     }
 
     case "file": {
@@ -469,22 +343,14 @@ function contentBlockToAiSdkUserParts(
         return [{ type: "text", text: modelMessageContentToText([block]) }];
       }
       const unsupportedText = unsupportedInputMediaText(block, options.inputFormat);
-      if (unsupportedText) {
-        return [
-          {
-            type: "text",
-            text: unsupportedText,
-          },
-        ];
-      }
-      const data = block.dataUrl ? dataUrlToDataContent(block.dataUrl) : undefined;
+      if (unsupportedText) return [{ type: "text", text: unsupportedText }];
+      const data = dataUrlToDataContent(block);
       if (data) {
         return [
           {
             type: "file",
-            data: data.data,
+            ...data,
             filename: block.name,
-            mediaType: block.mediaType,
           },
         ];
       }

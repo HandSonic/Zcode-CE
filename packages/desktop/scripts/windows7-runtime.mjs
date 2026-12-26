@@ -4,7 +4,7 @@ import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { extractPrebuiltArchive } from "../../../scripts/prebuilt-binary-extract.mjs";
+import unzipper from "unzipper";
 
 // 固定发行资产和摘要，禁止把官方 Electron 或上游更新的归档误当成 Win7 运行时。
 export const WINDOWS7_RUNTIME = Object.freeze({
@@ -101,7 +101,9 @@ export async function prepareWindows7Ripgrep({ cacheDirectory, extractDirectory 
     prepareCachedAsset(ripgrepArchive, resolve(cacheDirectory, `${ripgrepFile}.zip`)),
     prepareCachedAsset(pcre2License, resolve(cacheDirectory, "PCRE2-10.42-LICENCE")),
   ]);
-  extractPrebuiltArchive({ archivePath, archiveExt: "zip", extractDir: extractDirectory });
+  // 4.2 已移除旧解压脚本，使用上游的 ZIP 依赖解压已核验的固定归档。
+  const archive = await unzipper.Open.file(archivePath);
+  await archive.extract({ path: extractDirectory });
   const directory = resolve(extractDirectory, ripgrepFile);
   await verifySha256(resolve(directory, "rg.exe"), ripgrepBinarySha256, "Win7 ripgrep");
   await copyFile(licensePath, resolve(directory, "PCRE2-LICENCE"));

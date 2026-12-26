@@ -18,7 +18,7 @@ import ts from "typescript";
  *
  * 判据落在「用户实际看到的那一层」：本文件断言的是 i18n 字典的字符串取值（AST 提取），
  * 不是源码文本 —— 注释里合法地写着 `**`（那是给维护者看的），源码扫描会把它们一起算进去。
- * 真浏览器侧的对照证据见 `.reverse/92-copy-format/harness/`（vite build + node probe-render.mjs）。
+ * 真浏览器侧的对照证据见 `.local/reports/engineering/copy-format/harness/`（vite build + node probe-render.mjs）。
  *
  * 规则与理由见 `docs/development/copy-and-format.md` §2。
  */
@@ -286,26 +286,16 @@ function countCommentPairs(filePath: string, source: string): number {
   return count;
 }
 
-/**
- * 取要检查的源码文件。
- *
- * 为什么用 git 而不是 readdir：扫全目录会把生成物算进来（`packages/desktop/mock-cdn|bundled-agents|out|dist-release`），
- * 实测让注释强调数从 2619 虚高到 82798（15 倍）。
- *
- * 为什么要连未跟踪文件一起（`--others --exclude-standard`）：只查 `ls-files` 会漏掉
- * 「刚写的新文件」—— 而那恰恰是最可能出现新注释的地方（变异验证实测：新文件里加 `` 时护栏不报**）。
- * 生成物目录都已在 `.gitignore` 里（实测 `git check-ignore` 命中 out/、dist/、mock-cdn/），
- * 所以 `--exclude-standard` 不会把它们带进来。
- */
+// Git 索引包含尚未暂存的删除项。保留新增源码，但不读取已经删除的文件。
 function scannedSourceFiles(): string[] {
   const run = (args: string[]): string[] =>
     execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
       .split("\n")
       .filter((file: string) => /\.(ts|tsx|mjs|cjs|js|jsx)$/.test(file));
-  return [
-    ...run(["ls-files", "packages", "apps"]),
-    ...run(["ls-files", "--others", "--exclude-standard", "packages", "apps"]),
-  ];
+  const deleted = new Set(run(["ls-files", "--deleted", "packages", "apps"]));
+  return run(["ls-files", "--cached", "--others", "--exclude-standard", "packages", "apps"]).filter(
+    (file) => !deleted.has(file),
+  );
 }
 
 /**
@@ -349,7 +339,7 @@ test("注释面的棘轮：不得超过基线（新注释不得带 markdown 强�
       "\n\n怎么修（按顺序判断）：\n" +
       "  1. 正常修法：**删掉注释里的 ** 强调**（改回直接陈述）。规则见 docs/development/copy-and-format.md §3。\n" +
       "  2. 只有在**既有**注释被清理、数字下降时，才运行收紧基线：\n" +
-      "     node .reverse/92-copy-format/tools/gen-copy-baseline.cjs --write\n" +
+      "     node .local/tools/copy-format/gen-copy-baseline.cjs --write\n" +
       "  3. **不要**为了让它变绿而手工把基线数字改大 —— 那正是这条棘轮要防的事。",
   );
 });

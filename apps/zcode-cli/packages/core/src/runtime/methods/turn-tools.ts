@@ -1,3 +1,6 @@
+import type { ModelCallWrapper, ToolSearchExecutionContext } from "@zcode/contracts";
+import { sortByCompleteIndex } from "@zcode/contracts";
+import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
 import { createPartId, traceContextToLogContext, TurnMachineImpl } from "../deps.js";
 import type {
   MessageId,
@@ -50,6 +53,7 @@ export async function executeToolCallsForModelStep(
     result: RuntimeModelTextResult;
     streamedToolResults?: StreamedToolExecutionResult[];
     toolCalls: ModelToolCall[];
+    toolSearch?: ToolSearchExecutionContext;
   },
 ): Promise<"continue" | "break"> {
   const model = state.model;
@@ -57,13 +61,28 @@ export async function executeToolCallsForModelStep(
     throw new Error("Model-backed tool execution requires the loop Model");
   }
   const modelSelection = { providerId: model.providerId, modelId: model.modelId };
-  const coreToolCalls: ToolCall[] = options.toolCalls.map((tc) => ({
-    id: tc.id as ToolCallId,
-    // Model step admission 已完成类型/ID 校验；这里保留可恢复的原始空白名称，
-    // 让 executor 强制走 registry miss，而不是把 storage 占位值当成真实工具。
-    name: tc.name,
-    input: tc.input,
-  }));
+  // 包装调用的解包必须早于任何 part / 事件 / 调度：tool part、ToolCall* 事件与内部历史
+  // 统一使用目标身份，包装标记只留在 part metadata 与 ToolCall 上供协议出口还原。
+  // 准入失败的调用保持包装身份，由 executor 的公共准入给出配对的失败结果。
+  const wrapperByCallId = new Map<string, ModelCallWrapper>();
+  // 工具的执行与结果按块到达顺序提交：blockIndex 在 tool_input_start 分配，toolCalls 却按
+  // tool_call 事件到达排列，两者可能不同（openai-compatible 在流末尾一次性发出全部调用）。
+  // 只用一个顺序来源，live 与冷恢复的 tool_use 和结果顺序才一致。
+  // 只在所有调用都有合法序号时排序；旧数据与未编号的非流式结果保持原顺序。
+  const orderedToolCalls =
+    sortByCompleteIndex(options.toolCalls, (toolCall) => toolCall.blockIndex) ?? options.toolCalls;
+  const coreToolCalls: ToolCall[] = orderedToolCalls.map((tc) => {
+    // Model step admission 已完成类型/ID 校验；空名按原值保留，让 executor 强制走 registry miss，
+    // 而不是把 storage 占位值当成真实工具。
+    const admission = resolveDeferredToolCall<ToolCall>(
+      { ...tc, id: tc.id as ToolCallId },
+      options.toolSearch,
+      this.registry,
+    );
+    if (admission.call.modelCallWrapper)
+      wrapperByCallId.set(admission.call.id, admission.call.modelCallWrapper);
+    return admission.call;
+  });
   const streamedResultsById = new Map(
     (options.streamedToolResults ?? []).map((entry) => [entry.toolCallId, entry]),
   );
@@ -71,6 +90,7 @@ export async function executeToolCallsForModelStep(
   const toolParts = new Map<
     string,
     {
+      blockIndex?: number;
       partID: ReturnType<typeof createPartId>;
       declarationIndex: number;
       input: Record<string, unknown>;
@@ -81,6 +101,7 @@ export async function executeToolCallsForModelStep(
     const streamed = streamedResultsById.get(toolCall.id as ToolCallId);
     if (streamed) {
       toolParts.set(toolCall.id, {
+        blockIndex: toolCall.blockIndex,
         declarationIndex,
         partID: streamed.partID,
         input: streamed.input,
@@ -89,13 +110,18 @@ export async function executeToolCallsForModelStep(
       if (streamed.ledgerRecorded === false) {
         await persistPendingToolPart(this, {
           assistantMessageId: options.assistantMessageId,
+          blockIndex: toolCall.blockIndex,
           declarationIndex,
           input: streamed.input,
           partID: streamed.partID,
           toolCall,
           traceContext: options.modelTraceContext,
           model,
-          metadata: mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+          metadata: withModelCallWrapper(
+            mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+            wrapperByCallId,
+            toolCall.id,
+          ),
         });
         await emitStreamingToolLedgerUpdate(this, state.events, options.modelTraceContext, {
           assistantMessageId: options.assistantMessageId,
@@ -116,6 +142,7 @@ export async function executeToolCallsForModelStep(
     const partID = createPartId();
     const normalizedInput = toRecordInput(toolCall.input);
     toolParts.set(toolCall.id, {
+      blockIndex: toolCall.blockIndex,
       declarationIndex,
       partID,
       input: normalizedInput,
@@ -123,13 +150,18 @@ export async function executeToolCallsForModelStep(
     });
     await persistPendingToolPart(this, {
       assistantMessageId: options.assistantMessageId,
+      blockIndex: toolCall.blockIndex,
       declarationIndex,
       input: normalizedInput,
       partID,
       toolCall,
       traceContext: options.modelTraceContext,
       model,
-      metadata: mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+      metadata: withModelCallWrapper(
+        mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+        wrapperByCallId,
+        toolCall.id,
+      ),
     });
     await emitStreamingToolLedgerUpdate(this, state.events, options.modelTraceContext, {
       assistantMessageId: options.assistantMessageId,
@@ -178,6 +210,7 @@ export async function executeToolCallsForModelStep(
       tools: pendingToolCalls.map((tc) => tc.name),
     });
     const execution = await this.executeTools(pendingToolCalls, pendingSchedule, {
+      toolSearch: options.toolSearch,
       automationTurn: isAutomationMutationRestrictedTurn(state),
       offPeakTurn: isOffPeakCreateRestrictedTurn(state),
       signal: state.turnAbortSignal,
@@ -202,9 +235,16 @@ export async function executeToolCallsForModelStep(
               messageID: options.assistantMessageId,
               type: "tool",
               callID: toolCall.id,
+              ...(persisted.blockIndex !== undefined
+                ? { blockIndex: persisted.blockIndex }
+                : {}),
               declarationIndex: persisted.declarationIndex,
               tool: projectedToolName.toolName,
-              metadata: projectedToolName.metadata,
+              metadata: withModelCallWrapper(
+                projectedToolName.metadata,
+                wrapperByCallId,
+                toolCall.id,
+              ),
               state: {
                 status: "running",
                 input: persisted.input,
@@ -306,9 +346,15 @@ export async function executeToolCallsForModelStep(
           messageID: options.assistantMessageId,
           type: "tool",
           callID: result.toolCallId,
+          ...(persisted.blockIndex !== undefined ? { blockIndex: persisted.blockIndex } : {}),
           declarationIndex: persisted.declarationIndex,
           tool: projectedResultToolName.toolName,
-          metadata: projectedResultToolName.metadata,
+          // 包装标记必须活到 completed/error：冷恢复按它还原模型协议里的外层调用。
+          metadata: withModelCallWrapper(
+            projectedResultToolName.metadata,
+            wrapperByCallId,
+            result.toolCallId,
+          ),
           state: result.success
             ? {
                 status: "completed",
@@ -525,3 +571,19 @@ async function enqueueFollowUpUserInputFromToolResult(
     toolName: result.toolName,
   });
 }
+
+/**
+ * 在 part-level metadata 上附加包装标记（保留原有展示等字段）。
+ * 目标 part 从 pending 起就保存 modelCallWrapper，重存、历史复制与分支恢复都保留它；
+ * 冷恢复据此在 provider 请求里还原外层 DeferredToolCall 调用（见 session-history-hydrator）。
+ */
+function withModelCallWrapper(
+  metadata: Record<string, unknown> | undefined,
+  wrapperByCallId: ReadonlyMap<string, ModelCallWrapper>,
+  toolCallId: string,
+): Record<string, unknown> | undefined {
+  const wrapper = wrapperByCallId.get(toolCallId);
+  if (!wrapper) return metadata;
+  return { ...metadata, modelCallWrapper: wrapper };
+}
+

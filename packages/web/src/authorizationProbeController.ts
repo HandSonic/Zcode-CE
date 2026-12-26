@@ -41,6 +41,7 @@ export function createAuthorizationProbeController({
 }): AuthorizationProbeController {
   let lastProbedAttempt: number | null = null;
   let settled = false;
+  let generation = 0;
 
   return {
     notifyConnectionState(phase, attempt) {
@@ -48,16 +49,20 @@ export function createAuthorizationProbeController({
         return;
       }
       if (phase !== "reconnecting" && phase !== "failed") {
+        // 旧探测可能晚于新连接或主动断开返回，不能再决定当前连接的授权状态。
+        generation++;
+        lastProbedAttempt = null;
         return;
       }
       if (lastProbedAttempt !== null && attempt <= lastProbedAttempt) {
         return;
       }
       lastProbedAttempt = attempt;
+      const requestGeneration = generation;
 
       void (async () => {
         const outcome = await probe();
-        if (settled || outcome !== "unauthorized") {
+        if (requestGeneration !== generation || settled || outcome !== "unauthorized") {
           return;
         }
         settled = true;
@@ -68,6 +73,7 @@ export function createAuthorizationProbeController({
       return lastProbedAttempt;
     },
     reset() {
+      generation++;
       settled = false;
       lastProbedAttempt = null;
     },

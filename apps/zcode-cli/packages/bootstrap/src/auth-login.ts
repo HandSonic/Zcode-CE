@@ -1,21 +1,20 @@
+// Modified by ZCode: 参考 zai-org/ZCode 82a618d4 (Apache-2.0) 的 Z.AI 业务凭据交换，CE 登录和来源一次提交。
 import {
-  createCodingPlanApiKeyResolver,
+  exchangeZaiBusinessToken,
   createSharedZCodeCredentialStore,
   createCliOAuthClient,
   createCliOAuthPollToken,
   openUrlInBrowser,
-  SHARED_ZCODE_CREDENTIAL_KEYS,
   type BrowserOpenResult,
   type SharedZCodeCredentialStore,
-  type CliOAuthClient,
   type CliOAuthInitData,
   type CliOAuthPollData,
   type CliOAuthUser,
 } from "@zcode/adapters";
-import { createConfig } from "@zcode/adapters/config";
-import { createNodeHttpClientAdapter } from "@zcode/adapters/http";
+import { createCliAuthHttpClient } from "./auth-http.js";
 import type { EnvRecord } from "@zcode/adapters/model";
 import { buildZCodeEndpointUrls, resolveRuntimeZCodeEndpointOrigin } from "@zcode/shared";
+import { isCredentialStorageUnavailableError } from "@zcode/shared/credential-security";
 import {
   NodeModelSelectionConfigRepository,
   NodePersonalProviderConfigRepository,
@@ -27,23 +26,39 @@ import { dirname, join } from "node:path";
 import {
   createStandaloneAccountIdentityFromSecret,
   hasStandaloneCodingPlanAccess,
-  readStandaloneCodingPlanProviders,
   resolveStandaloneCodingPlanProvider,
+  standaloneAccountAuthSourceCredentialKey,
   standaloneAccountIdentityCredentialKey,
   standaloneAccountProviderCredentialKey,
 } from "./app/standalone-account-provider-runtime.js";
+import {
+  captureLoginSessionSnapshot,
+  captureStandaloneAccountSnapshot,
+  commitLoginSessionChange,
+  commitStandaloneAccountCredentials,
+  serializeLoginUserInfo,
+  supersededLoginError,
+  type LoginProviderId,
+} from "./auth-login-credentials.js";
 import { throwIfAborted, waitWithAbort } from "./auth-login-abort.js";
+import { ZCodeCliLoginError } from "./auth-login-error.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { pollUntilReady } from "./auth-login-polling.js";
 
+// 登录与账号组快照共用错误契约，对外仍从本入口导出。
+export { ZCodeCliLoginError };
+
+// 登出与登录共用键表和整组 CAS，调用方（CLI / TUI）仍从本入口导入。
+export { logoutZCodeCli } from "./auth-logout.js";
+export type { LogoutZCodeCliOptions, LogoutZCodeCliResult } from "./auth-logout.js";
+
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1_000;
 
-export type CodingPlanProviderId = "bigmodel" | "zai";
+export type CodingPlanProviderId = LoginProviderId;
 
 export interface LoginZCodeCliOptions {
   providerId?: CodingPlanProviderId;
   abortSignal?: AbortSignal;
-  apiKeyResolver?: ReturnType<typeof createCodingPlanApiKeyResolver>;
   baseUrl?: string;
   credentialStore?: SharedZCodeCredentialStore;
   env?: EnvRecord;
@@ -86,15 +101,6 @@ export interface ConfigureCodingPlanApiKeyResult {
   providerId: CodingPlanProviderId;
 }
 
-export interface LogoutZCodeCliOptions {
-  credentialStore?: SharedZCodeCredentialStore;
-  env?: EnvRecord;
-}
-
-export interface LogoutZCodeCliResult {
-  credentialsPath: string;
-}
-
 export async function hasConfiguredStandaloneCodingPlan(
   options: {
     credentialStore?: SharedZCodeCredentialStore;
@@ -104,24 +110,6 @@ export async function hasConfiguredStandaloneCodingPlan(
   const credentialStore =
     options.credentialStore ?? createSharedZCodeCredentialStore({ env: options.env });
   return hasStandaloneCodingPlanAccess(credentialStore, options.env ?? process.env);
-}
-
-export class ZCodeCliLoginError extends Error {
-  readonly code:
-    | "auth_failed"
-    | "auth_timeout"
-    | "config_update_failed"
-    | "credential_write_failed";
-
-  constructor(
-    code: ZCodeCliLoginError["code"],
-    message: string,
-    options: { cause?: unknown } = {},
-  ) {
-    super(message, options);
-    this.name = "ZCodeCliLoginError";
-    this.code = code;
-  }
 }
 
 export async function loginZCodeCli(
@@ -143,7 +131,23 @@ export async function loginZCodeCli(
     throwIfAborted(signal);
     const pollToken = options.pollToken ?? createCliOAuthPollToken();
     const credentialStore = options.credentialStore ?? createSharedZCodeCredentialStore({ env });
-    const oauthClient = createOAuthClient(options, env);
+    // 快照必须在发起登录时读：待授权期间另一进程可能已经完成登录，只有这份快照能让提交
+    // 识别出「本轮结果已陈旧」并整组丢弃，而不是用旧响应覆盖新会话。
+    const configured = await resolveStandaloneCodingPlanProvider(providerId, env);
+    const connection = {
+      identityCredentialKey: standaloneAccountIdentityCredentialKey(configured.providerId),
+      sourceCredentialKey: standaloneAccountAuthSourceCredentialKey(configured.providerId),
+    };
+    const loginSnapshot = await captureLoginSessionSnapshot(credentialStore, signal, connection);
+    throwIfAborted(signal);
+    const httpClient = options.httpClient ?? createCliAuthHttpClient(env);
+    const oauthClient = createCliOAuthClient({
+      baseUrl:
+        options.baseUrl ??
+        buildZCodeEndpointUrls(resolveRuntimeZCodeEndpointOrigin(env)).apiBaseUrl,
+      providerId,
+      httpClient,
+    });
     const initData = await waitWithAbort(oauthClient.init({ pollToken }, { signal }), signal);
     const remainingMs = Math.min(deadlineMs, initData.expires_at * 1_000) - now();
     if (remainingMs <= 0) throw timeoutError();
@@ -172,43 +176,38 @@ export async function loginZCodeCli(
           ? timeoutError()
           : new ZCodeCliLoginError(code, "Authorization failed. Please retry login."),
     });
-    const apiKey = await waitWithAbort(
-      resolveCodingPlanApiKey({
-        accessToken: readyData.accessToken,
-        env,
-        httpClient: options.httpClient,
-        family: providerId,
-        resolver: options.apiKeyResolver,
-        signal,
-      }),
-      signal,
-    );
-    // A cancelled/expired attempt must not persist a late ready response or API key.
+    // 旧版把原始 Z.AI OAuth 写进业务 access，重启后已无法使用。登录只保存长期登录态，
+    // 不再复制 Secret；短期项目令牌到真正请求时才由独立运行时换取。
+    const accessToken =
+      providerId === "zai"
+        ? await waitWithAbort(
+            exchangeZaiBusinessToken(httpClient, readyData.accessToken, signal, env),
+            signal,
+          )
+        : readyData.accessToken;
     throwIfAborted(signal);
     try {
-      if (providerId === "zai") {
-        await credentialStore.saveZaiLoginCredentials({
-          accessToken: readyData.accessToken,
-          jwtToken: readyData.token,
-          user: readyData.user,
-        });
-      } else {
-        await credentialStore.saveMany({
-          [SHARED_ZCODE_CREDENTIAL_KEYS.activeProvider]: providerId,
-          [SHARED_ZCODE_CREDENTIAL_KEYS.zcodeJwtToken]: readyData.token,
-          [SHARED_ZCODE_CREDENTIAL_KEYS.bigmodelAccessToken]: readyData.accessToken,
-          ...(readyData.refreshToken
-            ? { [SHARED_ZCODE_CREDENTIAL_KEYS.bigmodelRefreshToken]: readyData.refreshToken }
-            : {}),
-          [SHARED_ZCODE_CREDENTIAL_KEYS.bigmodelUserInfo]: JSON.stringify({
-            id: readyData.user.user_id,
-            username: readyData.user.name || readyData.user.email || readyData.user.user_id,
-            displayName: readyData.user.name || readyData.user.email || readyData.user.user_id,
-            rawProfile: readyData.user,
-          }),
-        });
-      }
+      const committed = await commitLoginSessionChange(credentialStore, loginSnapshot, {
+        providerId,
+        accessToken,
+        connection: { ...connection, accountIdentity: readyData.user.user_id },
+        zcodeJwtToken: readyData.token,
+        userInfoRaw: serializeLoginUserInfo(providerId, readyData.user),
+        // zai 的授权响应不带 refresh token（Host 也只取 bigmodel 下发的那一枚），
+        // 因此 zai 登录不写这个键：落盘字段集合与 Host 侧保持一致。
+        ...(providerId === "bigmodel" && readyData.refreshToken
+          ? { refreshToken: readyData.refreshToken }
+          : {}),
+      });
+      if (!committed) throw supersededLoginError();
     } catch (error) {
+      // CAS 失败不是写盘故障，已带「重新登录」的可操作提示，不能被包装成 credential_write_failed。
+      if (
+        error === signal.reason ||
+        error instanceof ZCodeCliLoginError ||
+        isCredentialStorageUnavailableError(error)
+      )
+        throw error;
       throw new ZCodeCliLoginError(
         "credential_write_failed",
         "Login succeeded but writing credentials failed.",
@@ -218,15 +217,19 @@ export async function loginZCodeCli(
     throwIfAborted(signal);
     let configPatch: StandaloneCodingPlanPersistenceResult;
     try {
-      configPatch = await persistStandaloneCodingPlanConnection({
-        accountIdentity: readyData.user.user_id,
-        apiKey,
+      configPatch = await persistStandaloneModelSelection({
+        ...configured,
         credentialStore,
         env,
         personalProviderConfigPath: options.personalProviderConfigPath,
-        providerId,
       });
     } catch (error) {
+      if (
+        error === signal.reason ||
+        error instanceof ZCodeCliLoginError ||
+        isCredentialStorageUnavailableError(error)
+      )
+        throw error;
       throw new ZCodeCliLoginError(
         "config_update_failed",
         "Login succeeded but updating ZCode config failed.",
@@ -264,13 +267,27 @@ export async function configureCodingPlanApiKey(
   }
   const credentialStore =
     options.credentialStore ?? createSharedZCodeCredentialStore({ env: options.env });
-  const configPatch = await persistStandaloneCodingPlanConnection({
-    accountIdentity: createStandaloneAccountIdentityFromSecret(apiKey),
+  const env = options.env ?? process.env;
+  const configured = await resolveStandaloneCodingPlanProvider(options.providerId, env);
+  const { providerId } = configured;
+  const accountIdentity = createStandaloneAccountIdentityFromSecret(apiKey);
+  const credentialKeys = {
+    identityCredentialKey: standaloneAccountIdentityCredentialKey(providerId),
+    sourceCredentialKey: standaloneAccountAuthSourceCredentialKey(providerId),
+    apiKeyCredentialKey: standaloneAccountProviderCredentialKey({ providerId, accountIdentity }),
+  };
+  const snapshot = await captureStandaloneAccountSnapshot(credentialStore, credentialKeys);
+  const committed = await commitStandaloneAccountCredentials(credentialStore, snapshot, {
+    ...credentialKeys,
+    accountIdentity,
     apiKey,
+  });
+  if (!committed) throw supersededLoginError();
+  const configPatch = await persistStandaloneModelSelection({
+    ...configured,
     credentialStore,
-    env: options.env ?? process.env,
+    env,
     personalProviderConfigPath: options.personalProviderConfigPath,
-    providerId: options.providerId,
   });
   return {
     configPath: configPatch.path,
@@ -279,67 +296,19 @@ export async function configureCodingPlanApiKey(
   };
 }
 
-export async function logoutZCodeCli(
-  options: LogoutZCodeCliOptions = {},
-): Promise<LogoutZCodeCliResult> {
-  const credentialStore =
-    options.credentialStore ?? createSharedZCodeCredentialStore({ env: options.env });
-  const providerIds = (await readStandaloneCodingPlanProviders(options.env ?? process.env)).map(
-    ({ providerId }) => providerId,
-  );
-  const identityKeys = providerIds.map(standaloneAccountIdentityCredentialKey);
-  const identities = await credentialStore.loadMany(identityKeys);
-  const dynamicApiKeyKeys = providerIds.flatMap((providerId) => {
-    const identity = identities[standaloneAccountIdentityCredentialKey(providerId)]?.trim();
-    return identity
-      ? [
-          standaloneAccountProviderCredentialKey({
-            providerId,
-            accountIdentity: identity,
-          }),
-        ]
-      : [];
-  });
-  const keys = [
-    ...Object.values(SHARED_ZCODE_CREDENTIAL_KEYS),
-    ...identityKeys,
-    ...dynamicApiKeyKeys,
-  ];
-  const current = await credentialStore.loadMany(keys);
-  await credentialStore.deleteIfValues(
-    Object.fromEntries(
-      Object.entries(current).flatMap(([key, value]) => (value === null ? [] : [[key, value]])),
-    ),
-  );
-  return {
-    credentialsPath: credentialStore.filePath,
-  };
-}
-
 interface StandaloneCodingPlanPersistenceResult {
   readonly mainModel: string;
   readonly path: string;
 }
 
-async function persistStandaloneCodingPlanConnection(input: {
-  readonly accountIdentity: string;
-  readonly apiKey: string;
+async function persistStandaloneModelSelection(input: {
+  readonly modelId: string;
+  readonly providerId: string;
   readonly credentialStore: SharedZCodeCredentialStore;
   readonly env: EnvRecord;
   readonly personalProviderConfigPath?: string;
-  readonly providerId: CodingPlanProviderId;
 }): Promise<StandaloneCodingPlanPersistenceResult> {
-  const configuredProvider = await resolveStandaloneCodingPlanProvider(input.providerId, input.env);
-  const providerId = configuredProvider.providerId;
-  const modelId = configuredProvider.modelId;
-  const credentialKey = standaloneAccountProviderCredentialKey({
-    providerId,
-    accountIdentity: input.accountIdentity,
-  });
-  await input.credentialStore.saveMany({
-    [standaloneAccountIdentityCredentialKey(providerId)]: input.accountIdentity,
-    [credentialKey]: input.apiKey,
-  });
+  const { providerId, modelId } = input;
   const path =
     input.personalProviderConfigPath ??
     input.env[ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]?.trim() ??
@@ -361,50 +330,4 @@ async function persistStandaloneCodingPlanConnection(input: {
     mainModel: `${providerId}/${modelId}`,
     path,
   };
-}
-
-function createOAuthClient(options: LoginZCodeCliOptions, env: EnvRecord): CliOAuthClient {
-  return createCliOAuthClient({
-    baseUrl:
-      options.baseUrl ?? buildZCodeEndpointUrls(resolveCliZCodeEndpointOrigin(env)).apiBaseUrl,
-    providerId: options.providerId ?? "zai",
-    httpClient: options.httpClient ?? createDefaultHttpClient(env),
-  });
-}
-
-function resolveCliZCodeEndpointOrigin(env: EnvRecord): string {
-  return resolveRuntimeZCodeEndpointOrigin(env);
-}
-
-function createDefaultHttpClient(env: EnvRecord) {
-  const config = createConfig({ env });
-  return createNodeHttpClientAdapter({
-    env,
-    proxyUrl: config.config.network.httpProxy,
-    noProxy: config.config.network.noProxy,
-    caCertFile: config.config.network.caCertFile,
-    timeoutMs: config.config.network.timeout,
-  });
-}
-
-async function resolveCodingPlanApiKey(input: {
-  accessToken: string;
-  env: EnvRecord;
-  httpClient?: Parameters<typeof createCodingPlanApiKeyResolver>[0]["httpClient"];
-  family: CodingPlanProviderId;
-  resolver?: ReturnType<typeof createCodingPlanApiKeyResolver>;
-  signal?: AbortSignal;
-}): Promise<string> {
-  const resolver =
-    input.resolver ??
-    createCodingPlanApiKeyResolver({
-      httpClient: input.httpClient ?? createDefaultHttpClient(input.env),
-    });
-  return resolver.resolve(
-    {
-      accessToken: input.accessToken,
-      family: input.family,
-    },
-    { signal: input.signal },
-  );
 }

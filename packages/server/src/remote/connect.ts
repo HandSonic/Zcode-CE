@@ -1,4 +1,4 @@
-import { SocketProtocol, ChannelClient } from "@zcode/rpc";
+import type { ChannelClient } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
 import { RemoteServiceAccess } from "@zcode/client";
 import {
@@ -12,8 +12,7 @@ import {
   ZCODE_REMOTE_RUNTIME_NETWORK_AUTHORITY_ENV_KEY,
 } from "@zcode/shared";
 import type { IRemoteBackend } from "./backend.js";
-import { wrapStdioStream } from "./stdio-socket.js";
-import { performHandshake } from "./handshake.js";
+import { openStdioRpc } from "./handshake.js";
 import { deployServer } from "./deploy.js";
 import type { DeployOptions } from "./deploy.js";
 import { assertSupportedRemoteLibc } from "@zcode/server/remote/remoteLibcSupport.js";
@@ -26,7 +25,7 @@ const BACKEND_DISCONNECT_EXIT_CODE = -1;
 export interface ConnectOptions extends DeployOptions {
   /** Client identifier for handshake */
   clientId?: string;
-  /** Handshake timeout in ms (default: 10000) */
+  /** Hello 与 RPC Initialize 共用的时限，默认 10 秒。 */
   handshakeTimeout?: number;
   /** Skip deploy step (assume server is already deployed) */
   skipDeploy?: boolean;
@@ -50,6 +49,44 @@ export interface RemoteRuntimeNetworkOptions {
 export interface RemoteConnection {
   services: IServiceAccessor;
   client: ChannelClient;
+  /**
+   * 传输形态。stdio：断开 = 结束远端进程（现有链路）；daemon：断开 = 只断 WS，daemon 与
+   * 会话继续存活，重连可继续操作同一 terminal（SPIKE §4.4）。
+   * 缺省视为 stdio，保持既有调用方语义不变。
+   */
+  transport?: "stdio" | "daemon";
+  /** daemon 传输：安装级稳定的 serverId（会话归属；daemon 重启后端口变而 serverId 不变）。 */
+  serverId?: string;
+  /** daemon 传输：本次连接的 daemon 状态快照，供第二阶段重连/重建状态机使用。 */
+  daemon?: {
+    host: string;
+    port: number;
+    /** Core 世代号：变化即代表 daemon 重启，旧会话已不存在。 */
+    generation?: number;
+    pid?: number;
+    /** 探测到的可执行文件（诊断/UI 提示用）。 */
+    bin: string;
+    /** daemon 的 server-root（core 日志在 <serverRoot>/run/core.log）。 */
+    serverRoot: string;
+  };
+  /** 回退到 stdio 的原因（仅 stdio 且曾探测 daemon 时存在）；用于能力提示与排障。 */
+  daemonFallbackReason?: string;
+  /**
+   * 回退原因码（UI 按码出文案，不解析字符串）：
+   * - `daemon-disabled` 调用方显式关闭；`transport-unsupported` 该 transport 无 direct-tcpip；
+   * - `daemon-not-installed` 远端没装；`daemon-start-failed` 装了但起不来；
+   * - `daemon-incompatible` 协议版本不一致/缺 serverId（回退而不是硬错：远端旧版 daemon
+   *   不该让本来可用 stdio 的工作区不可用）；
+   * - `daemon-unusable` 装了但当前状态不可用（crashed 等）；`daemon-connect-failed` 其它失败。
+   */
+  daemonFallbackCode?:
+    | "daemon-disabled"
+    | "transport-unsupported"
+    | "daemon-not-installed"
+    | "daemon-start-failed"
+    | "daemon-incompatible"
+    | "daemon-unusable"
+    | "daemon-connect-failed";
   dispose(): void;
   disposeAndWait(options?: { timeoutMs?: number }): Promise<void>;
 }
@@ -97,16 +134,7 @@ function throwIfRemoteConnectAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-/**
- * Connect to a remote zcode server via an IRemoteBackend.
- *
- * Steps:
- * 1. detect() → { platform, arch }
- * 2. Deploy if needed (upload node + server bundle + node-pty)
- * 3. exec server command
- * 4. Handshake (read hello, send ack)
- * 5. Wrap stdio → ISocket → SocketProtocol → ChannelClient → RemoteServiceAccess
- */
+/** 在远端部署服务并建立已就绪的 stdio RPC 连接。 */
 export async function connectRemote(
   backend: IRemoteBackend,
   options?: ConnectOptions,
@@ -127,7 +155,7 @@ export async function connectRemote(
 
   let removeAbortListener: () => void = () => undefined;
   try {
-    const connecting = connectRemoteUnchecked(backend, options);
+    const connecting = connectRemoteUnchecked(backend, disposeBackendOnce, options);
     if (!signal) {
       return await connecting;
     }
@@ -161,6 +189,7 @@ export async function connectRemote(
 
 async function connectRemoteUnchecked(
   backend: IRemoteBackend,
+  disposeBackendOnce: () => void,
   options?: ConnectOptions,
 ): Promise<RemoteConnection> {
   const clientId = options?.clientId ?? `desktop-${Date.now()}`;
@@ -174,7 +203,7 @@ async function connectRemoteUnchecked(
   throwIfRemoteConnectAborted(options?.signal);
   log("detected:", env);
   assertSupportedRemoteEnvironment(env);
-  // libc 能力边界：musl 上的失败是**不可捕获的段错误**（建终端时原生 fork），
+  // libc 能力边界：musl 上的失败是不可捕获的段错误（建终端时原生 fork），
   // 所以必须在部署资产之前 fail-closed，避免「部署成功 → 建终端 → 远端 server 进程被杀」。
   await assertSupportedRemoteLibc(backend, env, log);
 
@@ -198,30 +227,13 @@ async function connectRemoteUnchecked(
   throwIfRemoteConnectAborted(options?.signal);
   log("remote server exec started");
 
-  // Forward stderr for debugging
-  stream.stderr.on("data", (chunk: Buffer) => {
-    // 远端 zcode-server 的服务日志走 stderr，直接写 host stderr 时可能被结构化日志中继吞掉。
-    // 这里转成 host 的 console 日志，让 remote sqlite 初始化/锁冲突日志能稳定出现在连接日志面板和启动终端。
-    console.log(`[remote] ${chunk.toString().trimEnd()}`);
-  });
-
-  // 4. Handshake
-  log("performing handshake...");
-  const { hello, remaining } = await performHandshake(stream, clientId, options?.handshakeTimeout);
-  throwIfRemoteConnectAborted(options?.signal);
-  log("handshake done, server version:", hello.version);
-
-  // 5. Wrap into RPC channel
-  // If there's remaining data from handshake, push it back to the stream
-  // so it gets picked up by wrapStdioStream's data listener
-  if (remaining && remaining.length > 0) {
-    (stream.stdout as NodeJS.ReadableStream & { unshift(chunk: Buffer): void }).unshift(remaining);
-  }
-
-  const socket = wrapStdioStream(stream);
-  const protocol = new SocketProtocol(socket);
-  const client = new ChannelClient(protocol);
-  const services = new RemoteServiceAccess(client);
+  const forwardStderr = (chunk: Buffer) => console.log(`[remote] ${chunk.toString().trimEnd()}`);
+  stream.stderr.on("data", forwardStderr);
+  const startup = new AbortController();
+  const signal = options?.signal
+    ? AbortSignal.any([startup.signal, options.signal])
+    : startup.signal;
+  let connected = false;
   let hasReportedRemoteClose = false;
   let hasStreamClosed = false;
   let resolveStreamClosed!: () => void;
@@ -237,8 +249,11 @@ async function connectRemoteUnchecked(
   };
 
   const backendDisconnectDisposable = backend.onDidDisconnect?.((event) => {
-    // SSH keepalive 发现半开连接时，远端 server stdio channel 未必立刻 close。
-    // 这里把 backend 断连并入同一条关闭上报链路，让 host/main/UI 复用既有 session-close 收口。
+    // SSH keepalive 可能先于 stdio 发现断连，初始化阶段也不能等到握手超时。
+    if (!connected) {
+      startup.abort(event.error ?? new Error(`Remote backend disconnected: ${event.reason}`));
+      return;
+    }
     const errorMessage = event.error?.message;
     log(
       errorMessage
@@ -248,11 +263,34 @@ async function connectRemoteUnchecked(
     reportRemoteClose(BACKEND_DISCONNECT_EXIT_CODE);
   });
   const streamCloseDisposable = stream.onClose((code) => {
+    if (!connected) {
+      startup.abort(new Error(`Stream closed before handshake completed (exit code ${code})`));
+      return;
+    }
     hasStreamClosed = true;
     resolveStreamClosed();
     reportRemoteClose(code);
   });
+  const detach = () => {
+    backendDisconnectDisposable?.dispose();
+    streamCloseDisposable.dispose();
+    stream.stderr.off("data", forwardStderr);
+  };
 
+  log("performing handshake...");
+  let rpc;
+  try {
+    rpc = await openStdioRpc(stream, clientId, signal, options?.handshakeTimeout);
+    throwIfRemoteConnectAborted(signal);
+    connected = true;
+  } catch (error) {
+    detach();
+    rpc?.dispose();
+    throw error;
+  }
+  log("handshake done, server version:", rpc.hello.version);
+  const { client, dispose: disposeRpc } = rpc;
+  const services = new RemoteServiceAccess(client);
   let disposalStarted = false;
   let backendDisposed = false;
   let disposeAndWaitInFlight: Promise<void> | null = null;
@@ -262,30 +300,15 @@ async function connectRemoteUnchecked(
     }
     disposalStarted = true;
     backendDisconnectDisposable?.dispose();
-    client.dispose();
-    protocol.dispose();
-    // stdin.end 必须在任何 await 之前同步触发，让远端 stdio server 立即收到 EOF。
-    socket.dispose();
+    // 先同步发送 stdin EOF，保留退出码监听直到进程关闭或到达等待时限。
+    disposeRpc();
   };
-  const disposeBackend = () => {
-    if (backendDisposed) {
-      return;
-    }
+  const disposeBackend = (wait = false) => {
+    if (backendDisposed) return;
     backendDisposed = true;
-    streamCloseDisposable.dispose();
-    backend.dispose();
-  };
-  const disposeBackendAndWait = async () => {
-    if (backendDisposed) {
-      return;
-    }
-    backendDisposed = true;
-    streamCloseDisposable.dispose();
-    if (backend.disposeAndWait) {
-      await backend.disposeAndWait();
-      return;
-    }
-    backend.dispose();
+    detach();
+    if (wait && backend.disposeAndWait) return backend.disposeAndWait();
+    disposeBackendOnce();
   };
 
   return {
@@ -318,7 +341,7 @@ async function connectRemoteUnchecked(
         if (result === "timed-out") {
           log(`remote stdio close timed out after ${timeoutMs}ms`);
         }
-        await disposeBackendAndWait();
+        await disposeBackend(true);
       })();
       return disposeAndWaitInFlight;
     },
@@ -360,7 +383,7 @@ async function resolveRemoteRuntimeNetwork(
   }
 }
 
-function buildRemoteServerCommand(
+export function buildRemoteServerCommand(
   options: ConnectOptions | undefined,
   remoteRuntimeNetwork: RemoteRuntimeNetworkOptions | undefined,
 ): string {

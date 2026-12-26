@@ -128,7 +128,7 @@ test("共享缓存：多消费者只发一次请求（in-flight 去重 + TTL）�
 });
 
 test("类型段识别：isStartPlanEntitlementProductId 按 plan_id 的类型段判定，不按展示名", () => {
-  // 实测历史载荷（.reverse/08-entitlement/evidence）与本次改名后的形态。
+  // 实测历史载荷（.local/reports/account/entitlement-signing/evidence）与本次改名后的形态。
   assert.equal(isStartPlanEntitlementProductId("zcode-v3-start-plan-0924-wk"), true);
   assert.equal(isStartPlanEntitlementProductId("zcode-v3-start-plan-wk-0918"), true);
   assert.equal(isStartPlanEntitlementProductId("zcode-v3-start-plan-trust-build-0926"), true);
@@ -170,7 +170,7 @@ test("卡片渲染面护栏：领取卡片不得出现任何具体活动展示�
   for (const token of ["Weekend", "Trust Build", "周末", "信任构建"]) {
     assert.ok(
       !CARD_SOURCE.includes(token),
-      `ManualClaimPlanCard 源码不得出现展示名 \"${token}\"（识别与展示须名称无关）`,
+      `ManualClaimPlanCard 源码不得出现展示名 "${token}"（识别与展示须名称无关）`,
     );
   }
   // 展示名是数据：卡片必须原样渲染 plan.name。

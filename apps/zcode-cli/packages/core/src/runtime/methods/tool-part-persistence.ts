@@ -31,12 +31,15 @@ export async function persistPendingToolPart(
   runtime: AgentRuntimeInternal,
   options: {
     assistantMessageId: MessageId;
+    /** 块到达序号；旧路径（非流式未编号）没有，写入时省略。 */
+    blockIndex?: number;
     declarationIndex: number;
     input: Record<string, unknown>;
     partID: PartId;
     toolCall: ToolCall;
     traceContext: TraceContext;
-    metadata?: CompletedToolPartMetadata;
+    /** part-level metadata：MCP 展示 + 包装标记等结构化附加项，原样落盘供冷恢复读取。 */
+    metadata?: Record<string, unknown>;
     model: Model;
   },
 ): Promise<void> {
@@ -58,6 +61,7 @@ export async function persistPendingToolPart(
       messageID: options.assistantMessageId,
       type: "tool",
       callID: options.toolCall.id,
+      ...(options.blockIndex !== undefined ? { blockIndex: options.blockIndex } : {}),
       declarationIndex: options.declarationIndex,
       tool: projected.toolName,
       metadata: {

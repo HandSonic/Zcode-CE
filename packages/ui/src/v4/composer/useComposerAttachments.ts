@@ -1,5 +1,7 @@
 /* oxlint-disable eslint(max-lines) -- 附件采集、分 scope 上传调度和生命周期必须在同一 hook 中原子收口。 */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+// Modified by ZCode: 参考上游 82a618d4 的多选文件输入，保留 CE 的媒体预览和按作用域准入。
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { registerImageComposerTarget } from "@/image-preview-editor/index.js";
 import { toast } from "@/components/ui/toast.js";
 import { nanoid } from "nanoid";
 import type { AttachmentRef } from "@zcode/shared/zcode-protocol-v4";
@@ -10,10 +12,10 @@ import {
   OversizedInlinePdfAttachmentError,
   OversizedInlineVideoAttachmentError,
   createChatComposerAttachment,
-  createChatComposerPathAttachment,
   createClipboardTextAttachmentFilenameForDate,
   createClipboardTextPathComposerAttachment,
   formatAttachmentSize,
+  prepareChatComposerAttachments,
   revokeChatComposerAttachment,
   serializeChatComposerAttachment,
   shouldCreateClipboardTextAttachment,
@@ -29,7 +31,6 @@ import {
 import { useWhiteboardStore } from "@/store/whiteboardStore.js";
 import type { ChatComposerPasteEvent } from "@/LexicalChatInput.js";
 import type { IPromptAttachmentTransferService } from "@zcode/services";
-import type { IPlatformService } from "@zcode/shared";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useServices } from "@/hooks/useServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -123,15 +124,6 @@ interface UseComposerAttachmentsOptions {
    * preventDefault 并各自注入附件，用户看不见的后台草稿被静默塞入画板内容。
    */
   listenAddToChatEvents?: boolean;
-}
-
-async function selectAttachmentLocalPaths(
-  platform: Pick<IPlatformService, "selectFile" | "selectFiles">,
-): Promise<string[]> {
-  const selectedPaths = platform.selectFiles
-    ? await platform.selectFiles()
-    : await platform.selectFile().then((selectedPath) => (selectedPath ? [selectedPath] : []));
-  return selectedPaths.filter((path) => path.trim().length > 0);
 }
 
 function buildScopeKey(
@@ -625,18 +617,13 @@ export function useComposerAttachments(
     );
   }, [intl, scopeKey]);
 
-  const addPreparedAttachments = useCallback(
-    (selectedAttachments: ChatComposerAttachment[]) => {
-      if (selectedAttachments.length === 0) return;
+  const addAttachments = useCallback(
+    <T>(selected: readonly T[], prepare: (input: T) => ChatComposerAttachment) => {
+      if (selected.length === 0) return 0;
       const current = readComposerAttachmentScope(scopeKey);
-      const remainingSlots = MAX_CHAT_ATTACHMENTS - current.length;
-      if (remainingSlots <= 0) {
-        selectedAttachments.forEach(revokeChatComposerAttachment);
-        showAttachmentLimitWarning();
-        return;
-      }
-      const accepted = selectedAttachments.slice(0, remainingSlots);
-      selectedAttachments.slice(remainingSlots).forEach(revokeChatComposerAttachment);
+      const accepted = prepareChatComposerAttachments(current.length, selected, prepare);
+      if (accepted.length < selected.length) showAttachmentLimitWarning();
+      if (accepted.length === 0) return 0;
       const target = targetsRef.current.get(scopeKey);
       const items: ComposerAttachmentUploadItem[] = accepted.map((attachment) => {
         // 远端 identity 往往早于 remoteSessionId 注入；这段窗口不能退化为本地路径直读。
@@ -669,61 +656,53 @@ export function useComposerAttachments(
       });
       commitScope(scopeKey, (existing) => [...existing, ...items]);
       setAttachmentError(null);
-      if (selectedAttachments.length > remainingSlots) showAttachmentLimitWarning();
       for (const item of items) {
         if (item.uploadStatus === "queued") enqueueUpload(scopeKey, item.id);
       }
+      // 接受数量是唯一判据：图片编辑器据此决定「已加入附件」还是提示没有接收方。
+      return items.length;
     },
     [commitScope, enqueueUpload, scopeKey, showAttachmentLimitWarning],
   );
 
   const addAttachmentFiles = useCallback(
-    (selectedFiles: File[]) => {
-      addPreparedAttachments(
-        selectedFiles.map((file) => {
-          let localPath: string | undefined;
-          try {
-            const resolvedPath = platform.getPathForFile?.(file);
-            localPath = resolvedPath?.trim() ? resolvedPath : undefined;
-          } catch (error) {
-            // Electron 32+ 的 File 需要经 preload webUtils 解析；失败时仍可走 Web bytes。
-            logger.warn("[v4-composer-attachments] 解析附件本地路径失败", error);
-          }
-          return createChatComposerAttachment(file, localPath);
-        }),
-      );
+    (selectedFiles: File[]): number => {
+      return addAttachments(selectedFiles, (file) => {
+        let localPath: string | undefined;
+        try {
+          const resolvedPath = platform.getPathForFile?.(file);
+          localPath = resolvedPath?.trim() ? resolvedPath : undefined;
+        } catch (error) {
+          // Electron 32+ 的 File 需要经 preload webUtils 解析；失败时仍可走 Web bytes。
+          logger.warn("[v4-composer-attachments] 解析附件本地路径失败", error);
+        }
+        return createChatComposerAttachment(file, localPath);
+      });
     },
-    [addPreparedAttachments, platform],
+    [addAttachments, platform],
   );
 
-  const addAttachmentLocalPaths = useCallback(
-    (selectedPaths: string[]) => {
-      addPreparedAttachments(selectedPaths.map(createChatComposerPathAttachment));
-    },
-    [addPreparedAttachments],
-  );
+  useLayoutEffect(() => {
+    if (!listenAddToChatEvents || disabled) return;
+    // 图片标注导出的 PNG 要落进“当前”输入框：在 commit 阶段释放旧接收方，
+    // 避免 passive effect 之前的回调写进刚被切走的草稿。
+    return registerImageComposerTarget({
+      append: (file) => addAttachmentFiles([file]) === 1,
+    });
+  }, [addAttachmentFiles, disabled, listenAddToChatEvents, scopeKey]);
+
+  const hasAttachmentSlot = useCallback(() => {
+    if (readComposerAttachmentScope(scopeKey).length < MAX_CHAT_ATTACHMENTS) return true;
+    showAttachmentLimitWarning();
+    return false;
+  }, [scopeKey, showAttachmentLimitWarning]);
 
   const openAttachmentPicker = useCallback(() => {
-    if (readComposerAttachmentScope(scopeKey).length >= MAX_CHAT_ATTACHMENTS) {
-      showAttachmentLimitWarning();
-      return;
-    }
-    if (!platform.canSelectFilePath) {
-      attachmentInputRef.current?.click();
-      return;
-    }
-    void selectAttachmentLocalPaths(platform)
-      .then((paths) => addAttachmentLocalPaths(paths))
-      .catch((error) => {
-        logger.warn("[v4-composer-attachments] 选择附件路径失败", error);
-        setAttachmentError(
-          intl.formatMessage(
-            { id: "chat.attachments.readFailed" },
-            { message: error instanceof Error ? error.message : String(error) },
-          ),
-        );
-      });
-  }, [addAttachmentLocalPaths, intl, platform, scopeKey, showAttachmentLimitWarning]);
+    if (!hasAttachmentSlot()) return;
+    // 原生路径选择只返回路径，导致本地图片、视频和 PDF 缺少可打开的草稿预览。
+    // 统一从多选输入取得 File，桌面仍通过 getPathForFile 确定提交路径。
+    attachmentInputRef.current?.click();
+  }, [hasAttachmentSlot]);
 
   const handleAttachmentInputChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -759,6 +738,8 @@ export function useComposerAttachments(
       if (!shouldCreateClipboardTextAttachment(text)) return;
       event.preventDefault();
       event.stopPropagation?.();
+      // 满额时先拦截，避免落盘一个无法加入草稿的临时文件。异步返回后仍按实时名额准入。
+      if (!hasAttachmentSlot()) return;
       void (async () => {
         try {
           const attachment = await platform.createTempTextAttachment?.({
@@ -766,7 +747,9 @@ export function useComposerAttachments(
             filename: createClipboardTextAttachmentFilenameForDate(),
           });
           if (!attachment) throw new Error("当前平台不支持临时文本附件");
-          addPreparedAttachments([createClipboardTextPathComposerAttachment(text, attachment)]);
+          addAttachments([attachment], (item) =>
+            createClipboardTextPathComposerAttachment(text, item),
+          );
         } catch (error) {
           logger.warn("[v4-composer-attachments] 创建粘贴文本临时附件失败", error);
           setAttachmentError(
@@ -778,7 +761,7 @@ export function useComposerAttachments(
         }
       })();
     },
-    [addAttachmentFiles, addPreparedAttachments, disabled, intl, platform],
+    [addAttachmentFiles, addAttachments, disabled, hasAttachmentSlot, intl, platform],
   );
 
   const clearDragFeedbackTimer = useCallback(() => {

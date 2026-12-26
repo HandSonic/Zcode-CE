@@ -126,6 +126,12 @@ export interface ExecutionOutputLimit {
   /** 通用 pipe 执行的 artifact 上限；Bash 直写保留完整文件，不使用此上限。 */
   maxArtifactBytes?: number;
   /**
+   * 通用 collector 执行：额外保留每路最后 tailBytes 字节，结算时放进
+   * {@link ExecutionStreamResult.tail}。与 inline 上限无关——inline 截断照常计数、照常读到退出，
+   * 尾部不受总输出量影响。Bash 合并文件输出不使用此字段。缺席即不保留。
+   */
+  tailBytes?: number;
+  /**
    * Stop the process tree when a persisted stream reaches maxPersistedBytes.
    * 仅控制通用 collector 执行。Bash 的文件软阈值在前后台都生效，不受此开关影响。
    */
@@ -275,7 +281,23 @@ export interface BackgroundExecutionSnapshot {
   error?: ExecutionFailure;
 }
 
+// Modified by ZCode: 自上游 zai-org/ZCode v4.0.0 (a4b44451, Apache-2.0) 并入 adb 工作区外准入契约（resolveAdbExecutable）。
+export interface AdbExecutableRequest {
+  file: string;
+  cwd: string;
+  workspaceRoot: string;
+}
+
+export type AdbExecutableResolution =
+  | { status: "resolved"; path: string }
+  | { status: "workspace" | "missing" };
+
 export interface ExecutionPort {
+  /**
+   * 只解析和校验 adb，不启动子进程；返回工作区外的 canonical 绝对路径。
+   * 缺省实现视为适配器无法安全解析，Bash 会拒绝执行 adb 命令而不是交给 Shell 重新查找。
+   */
+  resolveAdbExecutable?(request: AdbExecutableRequest): Promise<AdbExecutableResolution>;
   run(request: ExecutionRequest, options?: ExecutionRunOptions): Promise<ExecutionResult>;
   start?(
     request: ExecutionRequest,

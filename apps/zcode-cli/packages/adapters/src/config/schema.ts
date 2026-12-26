@@ -2,6 +2,8 @@
 import { z } from "zod";
 import { MCP_SERVER_MAX_DISABLED_TOOLS, normalizeMcpDisabledTools } from "@zcode/contracts";
 import type { RuntimeConfigPatch } from "@zcode/contracts";
+import { skillOverridesSchema, skillsSchema } from "@zcode/shared/skill-path-policy";
+import { mergeSkillOverrides } from "./config-merger.js";
 
 const stringRecordSchema = z.record(z.string(), z.string());
 const unknownRecordSchema = z.record(z.string(), z.unknown());
@@ -45,12 +47,16 @@ const memorySchema = z.object({
 });
 
 const mcpServerBaseSchema = {
+  // Modified by ZCode: 连接池和协议已支持隔离设置；strict 文件校验漏键会丢弃整条服务器声明。
+  isolation: z.enum(["session", "workspace"]).optional(),
   // 设置页和 MCP adapter 已支持协议选择；配置入口漏掉该字段会因 strict 校验丢弃整个 server。
   protocolVersion: z.enum(["auto", "legacy", "2026-07-28"]).optional(),
   enabled: z.boolean().optional(),
   // 工具级启停：漏掉这一个键，用户配的 disabledTools 会被 strict 校验判为未知键而**丢弃整个 server**
   // （不是丢掉这一个字段）。工具名归一化在 normalizeMcpDisabledTools 里做，schema 只兜结构。
   disabledTools: z.array(z.string().min(1)).max(MCP_SERVER_MAX_DISABLED_TOOLS).optional(),
+  // 工具搜索的常驻加载：与 disabledTools 同理，strict 校验漏键会丢弃整个 server。
+  alwaysLoad: z.boolean().optional(),
   timeoutMs: positiveNumberSchema.optional(),
 };
 
@@ -245,26 +251,6 @@ export function pluginIdAliases(pluginId: string): readonly string[] {
     : [pluginId];
 }
 
-const skillToggleSchema = z.object({
-  enable: z.boolean().optional(),
-});
-
-// skill / command 可用性覆盖：key 为对应 .md 的绝对路径，enable:false 表示禁用
-const skillCommandOverrideSchema = z
-  .object({
-    enable: z.boolean().optional(),
-  })
-  .passthrough();
-const skillCommandOverridesSchema = z.record(z.string(), skillCommandOverrideSchema);
-const skillsSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    includeInstructions: z.boolean().optional(),
-    metadataBudget: positiveNumberSchema.optional(),
-    roots: z.array(z.string()).optional(),
-  })
-  .catchall(skillToggleSchema);
-
 const loggingSchema = z.object({
   level: z.enum(["debug", "info", "warn", "error"]).optional(),
   format: z.enum(["text", "json"]).optional(),
@@ -356,8 +342,8 @@ export const ZCodeConfigFileSchema = z
     mcp: mcpSchema.optional(),
     plugins: pluginsSchema.optional(),
     skills: skillsSchema.optional(),
-    skill: skillCommandOverridesSchema.optional(),
-    command: skillCommandOverridesSchema.optional(),
+    skill: skillOverridesSchema.optional(),
+    command: skillOverridesSchema.optional(),
     logging: loggingSchema.optional(),
     ui: uiSchema.optional(),
     toolConcurrency: toolConcurrencySchema.optional(),
@@ -374,7 +360,9 @@ export type ConfigDiagnosticSeverity = "warning" | "error";
 export type ConfigDiagnosticCode =
   | "config_file_invalid"
   | "config_mcp_server_invalid"
-  | "config_project_hooks_pending_trust";
+  | "config_project_hooks_pending_trust"
+  // 项目层 plugins.options 已从 merged config 剥离：写了也不生效，必须在装载时就说明原因。
+  | "config_project_plugin_options_ignored";
 
 export interface ConfigDiagnostic {
   code: ConfigDiagnosticCode;
@@ -469,10 +457,8 @@ function parsedConfigFileToRuntimePatch(parsed: ZCodeConfigFile): RuntimeConfigP
   if (parsed.plugins) config.plugins = normalizePluginConfig(parsed.plugins);
   const skillsConfig = parseSkillsRuntimeConfig(parsed.skills);
   if (skillsConfig) config.skills = skillsConfig;
-  const skillOverrides = mergeSkillCommandOverrides(
-    parsed.skill,
-    parseSkillOverridesFromPluralSkills(parsed.skills),
-  );
+  const plural = parseSkillOverridesFromPluralSkills(parsed.skills);
+  const skillOverrides = plural ? mergeSkillOverrides(parsed.skill, plural) : parsed.skill;
   if (skillOverrides) config.skillOverrides = skillOverrides;
   if (parsed.command) config.commandOverrides = parsed.command;
   if (parsed.logging) config.logging = parsed.logging;
@@ -615,17 +601,6 @@ function parseSkillOverridesFromPluralSkills(
     overrides[path] = { enable: value.enable };
   }
   return Object.keys(overrides).length > 0 ? overrides : undefined;
-}
-
-function mergeSkillCommandOverrides(
-  ...overridesList: Array<SkillCommandOverrideMap | undefined>
-): SkillCommandOverrideMap | undefined {
-  const merged: SkillCommandOverrideMap = {};
-  for (const overrides of overridesList) {
-    if (!overrides) continue;
-    Object.assign(merged, overrides);
-  }
-  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 function isSkillCommandOverrideValue(value: unknown): value is { enable?: boolean } {

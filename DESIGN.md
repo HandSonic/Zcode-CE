@@ -182,6 +182,7 @@ The dynamic-workflow timeline draws with a feature-scoped token family:
 - Keep brand color usage sparse and intentional.
 - Never mix `bg-background`, `bg-card`, and `bg-surface` without a clear layering reason.
 - Never replace semantic tokens with ad hoc values like `text-white/60`, `border-white/10`, or arbitrary neutral alpha fills.
+- Enforcement: `packages/ui/test/designTokenRatchet.test.ts` scans `packages/ui/src` for raw font sizes and raw color alphas against a tracked baseline (`.design-token-baseline.json`). New violations fail; after cleaning up, tighten the baseline with `node scripts/design-token-baseline.mjs` and commit the result.
 
 - `DesktopWindowFrame` uses `bg-background-alt` on macOS desktop. Windows, Linux, and Web keep `bg-background-win-alt`; child surface colors remain independent.
 - Linux desktop uses a `16px` outer window-shell radius around the `12px` workspace panels and their `4px` outer inset. Keep the shell radius and compositor clip path equal; maximized windows use `0px`.
@@ -492,9 +493,9 @@ Depth rules:
 
 ## Workspace layout
 
-Desktop and wide Web workspace content uses independent conversation, bottom terminal, and Side Pane frames. The conversation frame contains WorkspaceHeader and conversation; the optional terminal has its own frame below it, and Side Pane owns its tab bar. Frames use their own background and border, with 4px resizable gaps matching the macOS outer inset. Resize handles keep a transparent 4px hit area and show a 2px tertiary foreground (`foreground-subtlest/50`) line on hover, focus or drag. The indicator extends along the panel edge, inset by the panel radius at both ends, with rounded ends and no mask. Layout frames do not count toward content radius levels. Mobile remote control retains its single-column and drawer presentation.
+Desktop and wide Web workspace content uses independent conversation, bottom terminal, and Side Pane frames. The conversation frame contains WorkspaceHeader and conversation; the optional terminal has its own frame below it, and Side Pane owns its tab bar. Frames use their own background and border, with 4px resizable gaps matching the macOS outer inset. Resize handles keep a transparent 4px hit area and show a 2px tertiary foreground (`foreground-subtlest/50`) line on hover, focus or drag. The indicator extends along the panel edge, inset by the panel radius at both ends, with rounded ends and no mask. Layout frames do not count toward content radius levels.
 
-> **Upstream-only note.** The mobile remote-control feature was removed before this tree was open-sourced: there is no drawer implementation here and the narrow-remote switches are always `false`, so read that sentence as upstream design intent rather than as a description of code you can find in this repository. See [official-diff](docs/development/official-diff.md).
+At 767px and below, the self-hosted Web client simplifies the workspace header. Narrow windows also hide task navigation buttons. Use the existing responsive workspace, not a separate mobile shell. See [Web remote control](docs/development/web-remote-control.md).
 
 ## Responsive Behavior
 

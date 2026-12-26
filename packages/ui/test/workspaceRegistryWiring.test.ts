@@ -10,9 +10,11 @@ import {
   buildWorkspaceSidebarRows,
   countHiddenRegistryRows,
 } from "../src/hooks/workspaceSidebarRows.js";
-import { buildDefaultPersistPatch } from "../src/hooks/useTabPersistence.js";
+import { buildRemoteWorkspacePersistPatch } from "../src/root/remoteWorkspaceSessionPersistence.js";
+import { activateWorkspaceForDraft } from "../src/root/openWorkspaceFolderEntry.js";
+import { sortWorkspaceRegistryEntries } from "../src/lib/workspaceManagementPreferences.js";
 import type { WorkspaceRegistryEntry } from "@zcode/shared";
-import type { TabStoreState, WorkspaceTabState } from "../src/store/tabStore.js";
+import { createTabStore, type WorkspaceTabState } from "../src/store/tabStore.js";
 
 /**
  * M1.4 侧栏枚举来源切换 + §3.2 诚实未启动态的接线护栏。
@@ -55,17 +57,6 @@ function tab(id: string, workspacePath: string): WorkspaceTabState {
     workspacePath,
     workspacePurpose: "project",
   };
-}
-
-/** buildDefaultPersistPatch 只读这几个字段；用显式空态避免断言依赖 store 的其余实现。 */
-function emptyTabStoreState(): TabStoreState {
-  return {
-    tabs: [],
-    activeTabId: null,
-    activeWorkspacePath: null,
-    activeWorkspaceIdentity: null,
-    expandedWorkspacePaths: new Set<string>(),
-  } as unknown as TabStoreState;
 }
 
 test("派生列表以注册表为主序列，本机 tab 只补 tab 字段，且注册表行不物化成 tab", () => {
@@ -369,131 +360,69 @@ test("注册表补列行的会话列表条数必须与展示的会话数同源�
   );
 });
 
-/**
- * fix.2 / Task F1 的核心护栏：点击注册表行不得把工作区写进设置。
- *
- * 为什么这是护栏缺口而不是普通回归：131 号报告第 3 节判定，「点击后消失」的持久化后果来自
- * App.handleStartDraftInWorkspace 走 addTab ⇒ tab store 变化 ⇒ useTabPersistence 的 300ms 防抖
- * 把该路径写进 lastWorkspaceSession。此后它永久不再是注册表行（枚举被设置改写）。
- * 既有护栏只钉住「列出不物化」，点击路径完全没有覆盖（本文件当时的三处源码扫描都不含 App.tsx）。
- *
- * 判据分三层，缺一不可：
- *  ① 补丁层：viewOnly tab 不得出现在 lastWorkspaceSession 里（纯函数，直接断言 patch）；
- *  ② 源码层：点击路径不得再用 addTab（那是「把工作区固定到本客户端」的语义）；
- *  ③ 激活层：过滤不能把「激活」也挡掉，否则变成「点了没反应」—— 那是我们要修的缺陷形态本身。
- */
+test("点击注册表行只激活，不改变打开集合；手动打开同一目录才持久化", () => {
+  const tabs = createTabStore(null);
+  tabs.getState().addTab("/proj/a");
+  const before = buildRemoteWorkspacePersistPatch(tabs.getState());
+  assert.deepEqual(before.lastWorkspaceSession, [{ kind: "local", workspacePath: "/proj/a" }]);
+  const viewId = tabs.getState().activateOrOpenWorkspaceTab("/proj/ws-9");
+  assert.equal(tabs.getState().activeTabId, viewId);
+  assert.deepEqual(buildRemoteWorkspacePersistPatch(tabs.getState()), before);
 
-test("点击注册表行后 lastWorkspaceSession 逐字不变：viewOnly tab 不进持久化补丁", () => {
-  const baseTabs: TabStoreState["tabs"] = [
-    { id: "tab-a", kind: "workspace", label: "a", workspacePath: "/proj/a" },
-  ];
-  // 点击注册表行前：补丁里只有用户显式打开过的那条。
-  const before = buildDefaultPersistPatch({
-    ...emptyTabStoreState(),
-    tabs: baseTabs,
-    activeWorkspacePath: "/proj/a",
-  });
-  assert.deepEqual(
-    before.lastWorkspaceSession,
-    [{ kind: "local", workspacePath: "/proj/a" }],
-    "前置：基线里只有显式打开过的工作区",
-  );
-
-  // 点击一条注册表行：激活态被承载在一条 viewOnly tab 上（见 activateOrOpenWorkspaceTab）。
-  const after = buildDefaultPersistPatch({
-    ...emptyTabStoreState(),
-    tabs: [
-      {
-        id: "tab-view",
-        kind: "workspace",
-        label: "ws-9",
-        workspacePath: "/proj/ws-9",
-        viewOnly: true,
-      },
-      ...baseTabs,
-    ],
-    activeTabId: "tab-view",
-    activeWorkspacePath: "/proj/ws-9",
-  });
-
-  // ① 逐字不变：条数与内容都必须与点击前一致。
-  assert.deepEqual(
-    after.lastWorkspaceSession,
-    before.lastWorkspaceSession,
-    "点击注册表行后 lastWorkspaceSession 必须逐字不变（否则该路径永久变成显示偏好，" +
-      "枚举重新由设置决定 —— 正是 131 号报告第 3 节 (d) 判定的缺陷）",
-  );
-  assert.equal(
-    JSON.stringify(after.lastWorkspaceSession),
-    JSON.stringify(before.lastWorkspaceSession),
-    "逐字比对（含字段顺序）也必须一致",
-  );
-  // ③ 激活态仍然生效：过滤只作用于持久化，不得把「点了没反应」引进来。
-  assert.equal(
-    after.lastActiveTabIndex,
-    before.lastActiveTabIndex,
-    "激活索引必须与持久化列表同口径（viewOnly 行不得把它顶偏）",
-  );
+  tabs.getState().addTab("/proj/ws-9", { viewOnly: false });
+  assert.equal(tabs.getState().activeTabId, viewId);
+  assert.deepEqual(buildRemoteWorkspacePersistPatch(tabs.getState()).lastWorkspaceSession, [
+    { kind: "local", workspacePath: "/proj/ws-9" },
+    { kind: "local", workspacePath: "/proj/a" },
+  ]);
 });
 
-test("viewOnly 的过滤点必须穷尽：两条写 lastWorkspaceSession 的路径都过滤", () => {
-  // 写入点只有两个（其余都经它们）：
-  //   1) useTabPersistence.buildDefaultPersistPatch（无自定义 patch 时的默认路径）
-  //   2) remoteWorkspaceSessionPersistence.buildRemoteWorkspacePersistPatch（Root 注入的自定义 patch）
-  // 漏掉任何一个，viewOnly tab 都会从另一条路径落盘。
-  const persistence = readSource("src/hooks/useTabPersistence.ts");
-  assert.ok(
-    persistence.includes("!tab.viewOnly"),
-    "buildDefaultPersistPatch 必须过滤 viewOnly tab",
-  );
-
-  const remotePersistence = readSource("src/root/remoteWorkspaceSessionPersistence.ts");
-  assert.ok(
-    remotePersistence.includes("tab.viewOnly"),
-    "buildRemoteWorkspacePersistPatch 必须过滤 viewOnly tab（否则自定义 patch 路径会漏）",
-  );
-  // 索引必须与持久化列表同口径，否则激活 viewOnly 行时 lastActiveTabIndex 会指错位置。
-  assert.ok(
-    /const workspaceTabs = persistedTabs\.filter/.test(remotePersistence),
-    "lastActiveTabIndex 必须按过滤后的列表计算",
-  );
+test("从远端点击同路径的本机注册表行，只激活临时本机视图，主目录失效时不创建草稿", async () => {
+  for (const type of ["file", "directory"] as const) {
+    const store = createTabStore(null);
+    const key = "remote:docker:build:/src";
+    const remoteId = store.getState().addTab("/src", { workspaceIdentity: key });
+    const target = await activateWorkspaceForDraft({
+      store,
+      workspacePath: "/src",
+      stat: async ({ path }) => ({ path, type }),
+      signal: new AbortController().signal,
+    });
+    const state = store.getState();
+    assert.notEqual(state.activeTabId, remoteId);
+    assert.equal(state.activeWorkspaceIdentity, null);
+    assert.deepEqual(buildRemoteWorkspacePersistPatch(state).lastWorkspaceSession, []);
+    assert.equal(target === null, type === "file");
+    assert.equal(target?.workspaceIdentity, undefined);
+    const remote = await activateWorkspaceForDraft({
+      store,
+      workspacePath: "/src",
+      workspaceIdentity: `  ${key} `,
+      stat: async () => assert.fail("不应在本机探测远端主目录"),
+      signal: new AbortController().signal,
+    });
+    assert.equal(store.getState().activeTabId, remoteId);
+    assert.equal(remote?.workspaceIdentity, key);
+  }
 });
 
-test("点击路径不得用 addTab 打开工作区（那会把注册表行物化进设置）", () => {
-  const app = readSource("src/App.tsx");
-  const start = app.indexOf("const handleStartDraftInWorkspace = useCallback(");
-  assert.ok(start > 0, "必须能定位 handleStartDraftInWorkspace");
-  const body = app.slice(start, app.indexOf("useWorkspaceShellLifecycle({", start));
-  assert.ok(
-    body.includes("activateOrOpenWorkspaceTab("),
-    "打开一个尚未成为 tab 的工作区必须走 activateOrOpenWorkspaceTab（viewOnly 承载激活态）",
-  );
-
-  // 精确到「activateTabByPath 未命中」这条分支：它才是点击注册表行走的路径。
-  // 上面的 targetWorkspacePurpose 分支仍用 addTab，那是有意的 ——
-  // 「新建对话/对话工作区」是用户显式创建，本来就该持久化。
-  const fallbackStart = body.indexOf("!activateTabByPath(");
-  assert.ok(fallbackStart > 0, "必须能定位「未命中已有 tab」的兜底分支");
-  const fallback = body.slice(
-    fallbackStart,
-    body.indexOf("useWorkbenchGroupStore.getState()", fallbackStart),
-  );
-  assert.ok(
-    fallback.includes("activateOrOpenWorkspaceTab("),
-    "兜底分支必须走 activateOrOpenWorkspaceTab（只承载激活态、不写设置）",
-  );
-  assert.equal(
-    /\baddTab\(/.test(fallback),
-    false,
-    "兜底分支不得调用 addTab：addTab 的语义是「把工作区固定到本客户端」（会写回设置），" +
-      "用它打开注册表行就是「点击后消失」的成因",
-  );
-
-  // 反向验证锚点：把兜底分支的 activateOrOpenWorkspaceTab 换回 addTab，本用例立即变红。
+test("目录检查等待期间另选标签，不允许迟到结果抢回窗口", async () => {
+  const store = createTabStore(null);
+  const target = await activateWorkspaceForDraft({
+    store,
+    workspacePath: "/slow",
+    stat: async ({ path }) => {
+      store.getState().addTab("/other");
+      return { path, type: "directory" };
+    },
+    signal: new AbortController().signal,
+  });
+  assert.equal(target, null);
+  assert.equal(store.getState().activeWorkspacePath, "/other");
 });
 
 test("注册表缺口的 tab 仍可见：数据侧没有记录的工作区不得从侧栏消失", () => {
-  // 实测本机 3 个目录（/home/sixiao/aicode/fix/ZCode-CE、/tmp/pr1/ws、digital_ecosystemV2/）
+  // 实测本机 3 个目录（本仓库检出目录、/tmp/pr1/ws、digital_ecosystemV2/）
   // 只存在于客户端设置，任务索引库与会话库都没有它们。
   // 见 docs/development/workspace-registry.md 第 6 节「未实施项 3」与
   // taskIndexRepo.ts 的 listWorkspaceRegistryEntries 只合并任务索引单源。
@@ -553,4 +482,97 @@ test("新增文案在 zh-CN 与 en-US 都存在", () => {
     assert.equal(typeof zhCN[key], "string", "zh-CN 缺文案：" + key);
     assert.equal(typeof enUS[key], "string", "en-US 缺文案：" + key);
   }
+});
+
+/**
+ * 设置页「工作区」分区（F7 前半）。
+ *
+ * 列表只能来自服务端注册表（客户端不得自造枚举），展示名走 AppSettings 的按键补丁，
+ * 排序是本机展示偏好。回归后果都在观感上：自造枚举会让两个客户端列出不同工作区；
+ * 展示名写成整表覆盖会抹掉别的工作区的自定义名。
+ */
+test("设置页分区读注册表、展示名按键补丁写入、排序落在本机偏好", () => {
+  const section = readSource("src/settings/WorkspaceManagementSection.tsx");
+  const config = readSource("src/settings/settingsPageConfig.ts");
+  const prefs = readSource("src/lib/workspaceManagementPreferences.ts");
+
+  // 枚举来源唯一：只消费 useWorkspaceRegistry，不读 tab/settings 里的工作区集合。
+  assert.match(section, /useWorkspaceRegistry\(\)/u);
+  assert.doesNotMatch(section, /tabStore|activeWorkspacePath/u);
+  // 展示名只提交被改的那个键，并归一化输入。
+  assert.match(section, /buildWorkspaceDisplayNamePatch\(workspaceKey, nextName\)/u);
+  assert.match(section, /normalizeWorkspaceDisplayName\(draftName\)/u);
+  // 删除入口的条件必须写死在渲染里：仅有服务时才出现、远端工作区（带 identity）不提供，
+  // 且确认框必须先用后端 measure 的计数并要求输入展示名。
+  assert.match(section, /workspaceMaintenanceService && !entry\.workspaceIdentity/u);
+  assert.match(section, /measureWorkspace\(/u);
+  assert.match(section, /confirmName\.trim\(\) !== pending\.displayName/u);
+  // 移除只改变列表可见性，清理才走 purge。
+  assert.match(section, /removeWorkspaceFromList\(/u);
+  assert.match(section, /purgeWorkspace\(/u);
+
+  // 分区在设置页可见，且排序偏好落在本机键上。
+  assert.match(config, /id: "workspaceManagement"/u);
+  assert.match(prefs, /zcode-workspace-management-preferences/u);
+  assert.match(prefs, /export function sortWorkspaceRegistryEntries/u);
+});
+
+test("工作区管理文案双语在位（含清理清单与不删项）", () => {
+  const keys = [
+    "settings.workspaceManagement.title",
+    "settings.workspaceManagement.description",
+    "settings.workspaceManagement.sort.lastActivity",
+    "settings.workspaceManagement.sort.name",
+    "settings.workspaceManagement.sort.sessions",
+    "settings.workspaceManagement.sessionCount",
+    "settings.workspaceManagement.nameLabel",
+    "settings.workspaceManagement.editName",
+    "settings.workspaceManagement.nameSaved",
+    "settings.workspaceManagement.nameSaveFailed",
+    "settings.workspaceManagement.loading",
+    "settings.workspaceManagement.loadFailed",
+    "settings.workspaceManagement.empty",
+    "settings.workspaceManagement.removeFromList",
+    "settings.workspaceManagement.deleteWithData",
+    "settings.workspaceManagement.purgeTitle",
+    "settings.workspaceManagement.removeTitle",
+    "settings.workspaceManagement.confirmNameLabel",
+    "settings.workspaceManagement.purgeConfirm",
+    "settings.workspaceManagement.category.tasks",
+    "settings.workspaceManagement.category.taskGroups",
+    "settings.workspaceManagement.category.automations",
+    "settings.workspaceManagement.category.automationRuns",
+    "settings.workspaceManagement.category.offPeakTasks",
+    "settings.workspaceManagement.category.legacySnapshots",
+    "settings.workspaceManagement.category.checkpoints",
+    "settings.workspaceManagement.category.workspaceSettings",
+    "settings.workspaceManagement.skipped.hookTrust",
+    "settings.workspaceManagement.kept",
+    "settings.workspaceManagement.measureFailed",
+    "settings.workspaceManagement.category.workspaceRegistry",
+    "settings.workspaceManagement.skipped.cliSessions",
+    "settings.workspaceManagement.skipped.subagentTranscripts",
+    "settings.workspaceManagement.skipped.memory",
+    "settings.workspaceManagement.skipped.mcpTrust",
+    "settings.workspaceManagement.blockedRunning",
+    "settings.workspaceManagement.purgeIncomplete",
+  ];
+  for (const key of keys) {
+    assert.equal(typeof zhCN[key], "string", "zh-CN 缺文案：" + key);
+    assert.equal(typeof enUS[key], "string", "en-US 缺文案：" + key);
+  }
+});
+
+test("工作区排序：最近使用 / 名称 / 会话数，并列有稳定兜底", () => {
+  const rows = [
+    { key: "a", label: "Beta", lastActivityAt: 100, sessionCount: 2 },
+    { key: "b", label: "Alpha", lastActivityAt: 300, sessionCount: 1 },
+    { key: "c", label: "Gamma", lastActivityAt: 300, sessionCount: 5 },
+  ];
+  const by = (sortBy: "lastActivity" | "name" | "sessions") =>
+    sortWorkspaceRegistryEntries(rows, sortBy, (row) => row).map((row) => row.key);
+
+  assert.deepEqual(by("lastActivity"), ["b", "c", "a"]);
+  assert.deepEqual(by("name"), ["b", "a", "c"]);
+  assert.deepEqual(by("sessions"), ["c", "a", "b"]);
 });

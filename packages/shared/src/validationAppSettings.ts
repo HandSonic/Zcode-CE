@@ -1,6 +1,5 @@
 /* oxlint-disable eslint(max-lines) -- AppSettings schema 聚合历史迁移、默认值和 patch 校验，拆分会削弱设置迁移的单一入口。 */
 import { z } from "zod";
-import type { AppSettings } from "./protocol.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
 import { isKnownRemoteResourcePackageId } from "./remoteResourcePackages.js";
 import { wslUserSchema } from "./wslUserValidation.js";
@@ -12,6 +11,12 @@ import {
 import { providerFamilyConnectionSelectionSettingsSchema } from "./provider-family-connection-selection.js";
 import { resolveGithubMirrorPrefix } from "./githubMirror.js";
 import { normalizeRemoteAssetCdnBaseUrl } from "./remoteAssetCdn.js";
+import {
+  MAX_WORKSPACE_ADDITIONAL_DIRECTORIES,
+  normalizeWorkspaceAdditionalDirectories,
+} from "./workspaceAdditionalDirectories.js";
+import { appToolSearchModeSchema } from "./toolSearch.js";
+import { normalizeWorkspaceDisplayNames } from "./workspaceProjectView.js";
 import {
   MAX_CUSTOM_DANGEROUS_ENTRIES,
   MAX_DANGEROUS_PATTERN_LENGTH,
@@ -62,6 +67,34 @@ export const integratedTerminalShellSelectionSchema = z.discriminatedUnion("mode
   }),
 ]);
 const providerFamilyDomainSchema = z.enum(["zai", "bigmodel"]);
+
+/**
+ * 工作区附加目录表（X16）：键 = workspaceKey，值 = 目录列表。
+ *
+ * 归一化（去空白、去空串、去重、≤256）走 shared 的同一份纯函数：设置页保存与读盘共用，
+ * 手工编辑 setting.json 写进去的重复项/空白项不会绕过。整表无有效项时 `.transform` 返回
+ * undefined —— 「字段缺席」与「空表」等价，不设 default，免得给每份老配置伪造空表。
+ */
+const workspaceAdditionalDirectoriesSchema = z
+  .record(z.string(), z.array(z.string()).max(MAX_WORKSPACE_ADDITIONAL_DIRECTORIES))
+  .transform((value) => normalizeWorkspaceAdditionalDirectories(value));
+
+/**
+ * 写入补丁按单键合并：保留空数组（删除信号），由 settingService 用
+ * mergeWorkspaceAdditionalDirectories 应用到当前表。这里不做 transform，否则空列表会
+ * 在服务端看到之前就消失，删除动作退化成「没有改动」。
+ */
+const workspaceAdditionalDirectoriesPatchSchema = z.record(
+  z.string(),
+  z.array(z.string()).max(MAX_WORKSPACE_ADDITIONAL_DIRECTORIES),
+);
+
+/** 工作区展示名（B′ 项目投影）：读盘归一；补丁保留空串作为删除信号。 */
+const workspaceDisplayNamesSchema = z
+  .record(z.string(), z.string())
+  .transform((value) => normalizeWorkspaceDisplayNames(value));
+const workspaceDisplayNamesPatchSchema = z.record(z.string(), z.string());
+const hiddenWorkspaceKeysSchema = z.record(z.string().min(1), z.boolean());
 
 /**
  * 危险命令清单的用户偏差。三项都是可选的：**缺席即默认**（严格 + 默认项全开），
@@ -179,22 +212,24 @@ const remoteWorkspaceTargetSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
+const remoteSessionSchema = z.object({
+  kind: z.literal("remote"),
+  workspacePath: nonEmptyStringSchema,
+  localWorkspacePath: nonEmptyStringSchema.optional(),
+  workspaceIdentity: nonEmptyStringSchema.optional(),
+  target: remoteWorkspaceTargetSchema,
+  lastOpenedAt: z.number().int().nonnegative(),
+  lastConnectionStatus: z.enum(["connected", "failed"]),
+  lastConnectionError: z.string().optional(),
+});
+
 const appWorkspaceSessionEntrySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("local"),
     workspacePath: nonEmptyStringSchema,
     workspacePurpose: z.enum(["project", "conversation"]).default("project"),
   }),
-  z.object({
-    kind: z.literal("remote"),
-    workspacePath: nonEmptyStringSchema,
-    localWorkspacePath: nonEmptyStringSchema.optional(),
-    workspaceIdentity: nonEmptyStringSchema.optional(),
-    target: remoteWorkspaceTargetSchema,
-    lastOpenedAt: z.number().int().nonnegative(),
-    lastConnectionStatus: z.enum(["connected", "failed"]),
-    lastConnectionError: z.string().optional(),
-  }),
+  remoteSessionSchema,
 ]);
 
 const zcodeEndpointOriginSchema = z.preprocess((value) => {
@@ -324,16 +359,9 @@ function migrateLegacyLocalePreference(value: unknown): unknown {
   };
 }
 
-const legacyRemoteWorkspaceHistoryEntrySchema = z.object({
-  id: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
-  localWorkspacePath: nonEmptyStringSchema.optional(),
-  workspaceIdentity: nonEmptyStringSchema.optional(),
-  target: remoteWorkspaceTargetSchema,
-  lastOpenedAt: z.number().int().nonnegative(),
-  lastConnectionStatus: z.enum(["connected", "failed"]),
-  lastConnectionError: z.string().optional(),
-});
+const legacyRemoteWorkspaceHistoryEntrySchema = remoteSessionSchema
+  .omit({ kind: true })
+  .extend({ id: nonEmptyStringSchema });
 
 function stripHistoricalRemoteResourcePackages(target: unknown): unknown {
   if (!target || typeof target !== "object" || Array.isArray(target)) {
@@ -351,28 +379,24 @@ function stripHistoricalRemoteResourcePackages(target: unknown): unknown {
   return nextTarget;
 }
 
+function remoteSessionCandidate(
+  entry: Record<string, unknown>,
+  legacy: ReadonlyMap<string, z.infer<typeof legacyRemoteWorkspaceHistoryEntrySchema>>,
+) {
+  if (!entry.target && typeof entry.historyId === "string") {
+    const old = legacy.get(entry.historyId);
+    return old && { ...old, kind: "remote" };
+  }
+  return { ...entry, target: stripHistoricalRemoteResourcePackages(entry.target) };
+}
+
 function migrateLegacyWorkspaceSession(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return value;
   }
 
-  const raw = value as {
-    lastOpenTabs?: unknown;
-    lastWorkspaceSession?: unknown;
-    remoteWorkspaceHistory?: unknown;
-  };
-  const migrated = { ...raw } as Record<string, unknown>;
-  const lastWorkspaceSession = Array.isArray(raw.lastWorkspaceSession)
-    ? raw.lastWorkspaceSession
-    : [];
-
-  const hasLegacyRemoteEntries = lastWorkspaceSession.some((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return false;
-    }
-    return "historyId" in (entry as Record<string, unknown>);
-  });
-
+  const raw = value as Record<string, unknown>;
+  const migrated = { ...raw };
   const legacyRemoteHistory = Array.isArray(raw.remoteWorkspaceHistory)
     ? raw.remoteWorkspaceHistory
     : [];
@@ -394,100 +418,39 @@ function migrateLegacyWorkspaceSession(value: unknown): unknown {
     }),
   );
 
-  const migratedWorkspaceSessionEntries: Record<string, unknown>[] =
-    lastWorkspaceSession.length > 0
-      ? lastWorkspaceSession.flatMap((entry): Record<string, unknown>[] => {
-          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-            return [];
-          }
-
-          const rawEntry = entry as Record<string, unknown>;
-          if (rawEntry.kind === "local" && typeof rawEntry.workspacePath === "string") {
-            return [
-              {
-                kind: "local",
-                workspacePath: rawEntry.workspacePath,
-                workspacePurpose:
-                  rawEntry.workspacePurpose === "conversation" ? "conversation" : "project",
-              },
-            ];
-          }
-
-          if (rawEntry.kind === "remote") {
-            if (typeof rawEntry.workspacePath === "string" && rawEntry.target) {
-              return [
-                {
-                  ...rawEntry,
-                  target: stripHistoricalRemoteResourcePackages(rawEntry.target),
-                },
-              ];
-            }
-
-            if (typeof rawEntry.historyId === "string") {
-              const legacyRemoteEntry = legacyRemoteHistoryById.get(rawEntry.historyId);
-              return legacyRemoteEntry
-                ? [
-                    {
-                      kind: "remote",
-                      workspacePath: legacyRemoteEntry.workspacePath,
-                      ...(legacyRemoteEntry.localWorkspacePath
-                        ? { localWorkspacePath: legacyRemoteEntry.localWorkspacePath }
-                        : {}),
-                      ...(legacyRemoteEntry.workspaceIdentity
-                        ? { workspaceIdentity: legacyRemoteEntry.workspaceIdentity }
-                        : {}),
-                      target: stripHistoricalRemoteResourcePackages(legacyRemoteEntry.target),
-                      lastOpenedAt: legacyRemoteEntry.lastOpenedAt,
-                      lastConnectionStatus: legacyRemoteEntry.lastConnectionStatus,
-                      ...(legacyRemoteEntry.lastConnectionError
-                        ? { lastConnectionError: legacyRemoteEntry.lastConnectionError }
-                        : {}),
-                    },
-                  ]
-                : [];
-            }
-          }
-
-          return [];
-        })
+  // [] 表示用户已关闭全部标签，不能再从旧字段把它们合回来。
+  const entries = Array.isArray(raw.lastWorkspaceSession)
+    ? raw.lastWorkspaceSession
+    : Array.isArray(raw.lastOpenTabs)
+      ? raw.lastOpenTabs.map((workspacePath) => ({ kind: "local", workspacePath }))
       : [];
-  const migratedLegacyLocalEntries = Array.isArray(raw.lastOpenTabs)
-    ? raw.lastOpenTabs.flatMap((workspacePath) =>
-        typeof workspacePath === "string"
-          ? [
-              {
-                kind: "local" as const,
-                workspacePath,
-                workspacePurpose: "project" as const,
-              },
-            ]
-          : [],
-      )
-    : [];
-  const existingLocalWorkspacePaths = new Set(
-    migratedWorkspaceSessionEntries.flatMap((entry) =>
-      entry.kind === "local" && typeof entry.workspacePath === "string"
-        ? [entry.workspacePath]
-        : [],
-    ),
-  );
-  const nextWorkspaceSession = [
-    ...migratedWorkspaceSessionEntries,
-    ...migratedLegacyLocalEntries.filter(
-      (entry) => !existingLocalWorkspacePaths.has(entry.workspacePath),
-    ),
-  ];
-
-  // 旧 setting.json 把本地会话、远端历史、组合会话拆在三处存，
-  // 一旦只删掉其中一处，启动恢复就会出现“列表还在但恢复不到”或“远端数据残留”的分叉状态。
-  // 这里在 schema 解析阶段统一合并进 lastWorkspaceSession，并主动移除旧字段，
-  // 保证后续所有读写都只围绕单一真相源展开。
-  if (
-    nextWorkspaceSession.length > 0 ||
-    hasLegacyRemoteEntries ||
-    Array.isArray(raw.lastOpenTabs)
-  ) {
-    migrated.lastWorkspaceSession = nextWorkspaceSession;
+  const sessions: z.infer<typeof appWorkspaceSessionEntrySchema>[] = [];
+  const active = raw.lastActiveTabIndex;
+  for (const [index, entry] of entries.entries()) {
+    if (index === active) migrated.lastActiveTabIndex = sessions.length;
+    if (!entry || typeof entry !== "object") continue;
+    const candidate =
+      entry.kind === "remote"
+        ? remoteSessionCandidate(entry, legacyRemoteHistoryById)
+        : {
+            kind: entry.kind,
+            workspacePath: entry.workspacePath,
+            workspacePurpose:
+              entry.workspacePurpose === "conversation" ? "conversation" : "project",
+          };
+    const parsed = appWorkspaceSessionEntrySchema.safeParse(candidate);
+    if (parsed.success) sessions.push(parsed.data);
+  }
+  migrated.lastWorkspaceSession = sessions;
+  delete migrated.closedRemoteWorkspaceSessions;
+  if (Array.isArray(raw.closedRemoteWorkspaceSessions)) {
+    migrated.closedRemoteWorkspaceSessions = raw.closedRemoteWorkspaceSessions.flatMap((entry) => {
+      if (!entry || typeof entry !== "object" || entry.kind !== "remote") return [];
+      const parsed = remoteSessionSchema.safeParse(
+        remoteSessionCandidate(entry, legacyRemoteHistoryById),
+      );
+      return parsed.success ? [parsed.data] : [];
+    });
   }
   delete migrated.lastOpenTabs;
   delete migrated.remoteWorkspaceHistory;
@@ -553,8 +516,14 @@ const appSettingsObjectSchema = z.object({
   proactiveSuggestionsEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().default(false),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).default([]),
+  closedRemoteWorkspaceSessions: z.array(remoteSessionSchema).optional(),
   lastActiveTabIndex: z.number().int().nonnegative().default(0),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
+  workspaceAdditionalDirectories: workspaceAdditionalDirectoriesSchema.optional(),
+  workspaceDisplayNames: workspaceDisplayNamesSchema.optional(),
+  hiddenWorkspaceKeys: hiddenWorkspaceKeysSchema.optional(),
+  // 工具搜索模式：缺席 = off。不设 default，避免给老配置写进显式值。
+  toolSearchMode: appToolSearchModeSchema.optional(),
   dataBaseDir: z.string().trim().min(1).optional(),
   pendingPostUpdateReleaseNotes: postUpdateReleaseNotesPayloadSchema.optional(),
   receivePreviewUpdates: z.boolean().default(false),
@@ -644,9 +613,14 @@ export const appSettingsPatchSchema = z.object({
   proactiveSuggestionsEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).optional(),
+  closedRemoteWorkspaceSessions: z.array(remoteSessionSchema).optional(),
   lastActiveTabIndex: z.number().int().nonnegative().optional(),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
-  dataBaseDir: z.string().trim().min(1).optional(),
+  // 设置页按单键补丁写入（空列表 = 删除该键）；服务端按键合并，避免跨客户端 last-write-wins。
+  workspaceAdditionalDirectories: workspaceAdditionalDirectoriesPatchSchema.optional(),
+  workspaceDisplayNames: workspaceDisplayNamesPatchSchema.optional(),
+  hiddenWorkspaceKeys: hiddenWorkspaceKeysSchema.optional(),
+  toolSearchMode: appToolSearchModeSchema.optional(),
   pendingPostUpdateReleaseNotes: postUpdateReleaseNotesPayloadSchema.optional(),
   receivePreviewUpdates: z.boolean().optional(),
   autoDownloadAndInstallUpdates: z.boolean().optional(),

@@ -10,7 +10,7 @@ import type { ZCodeApp } from "../src/app/types.js";
 import type { TraceContext } from "@zcode/contracts";
 
 /**
- * T2 单测（zcode-plugins issue #60 / .reverse/102 T2）：CronCreate 标题冻结。
+ * T2 单测（zcode-plugins issue #60 / .local/reports/audit/upstream-audit T2）：CronCreate 标题冻结。
  *
  * 修复前 automation-port 在 CronCreate 成功后无条件 setCustomSessionTitle，
  * 不检查 titleSource——用户手动命名被 automation 标题反复覆盖（实测一天 4 次）。
@@ -112,6 +112,33 @@ test("CronCreate 成功后标题冻结传递 expectedTitleSources（custom 不�
     "first_input",
     "generated",
   ]);
+});
+
+test("即使旧会话还携带群话题地址，CronCreate 也不再将它写入任务", async () => {
+  const { context } = makeContext();
+  const record = context.sessions.get("task-session-1")!;
+  Object.assign(record, {
+    activeBotDeliveryTarget: {
+      botId: "bot-1",
+      chatType: "group",
+      provider: "lark",
+      providerUserId: "group-1",
+      threadId: "thread-1",
+    },
+  });
+  const request = context.requestClient;
+  let created: unknown;
+  context.requestClient = (method, params, schema) => {
+    if (method === zcodeProtocolMethods.automationCreate) created = params;
+    return request(method, params, schema);
+  };
+  await createProtocolAutomationPort(context, () => record).create(
+    { title: "每日构建", prompt: "跑构建", cron: "0 9 * * *" },
+    { sessionId: record.app.sessionId },
+  );
+  assert.ok(created && typeof created === "object" && "targetTaskId" in created);
+  assert.equal(created.targetTaskId, "task-session-1");
+  assert.ok(!Object.hasOwn(created, "botDeliveryTarget"));
 });
 
 test("无 createContext 时经 resolveOwnSession 解析归属会话并冻结标题", async () => {

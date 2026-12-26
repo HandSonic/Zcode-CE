@@ -1,5 +1,6 @@
 import * as permissionFullAccessRepository from "./repositories/permission-full-access.js";
 import { DatabaseSync } from "node:sqlite";
+import { guardSessionStoreWrites } from "./session-deleting.js";
 import type {
   CollaborationMode,
   ClaimLegacySessionWorkspaceInput,
@@ -29,6 +30,7 @@ import type {
   PartId,
   PermissionRuleset,
   ProjectId,
+  SessionDeletionState,
   SessionEntryInfo,
   SessionEntryType,
   ScriptWorkflowActivityRecord,
@@ -58,6 +60,7 @@ import type {
   UpdateSessionInput,
   UpdateScriptWorkflowRunInput,
   UsageStorePort,
+  WorkspaceId,
 } from "@zcode/contracts";
 // 端口留在领域包 @zcode/dynamic-workflow，这里只做类型引用：adapters 运行时不依赖它。
 import type { JournalStorePort } from "@zcode/dynamic-workflow";
@@ -96,6 +99,7 @@ import * as localSettingsRepository from "./repositories/local-settings.js";
 import * as messageRepository from "./repositories/messages.js";
 import * as scriptWorkflowActivityRepository from "./repositories/script-workflow-activities.js";
 import * as scriptWorkflowRunRepository from "./repositories/script-workflow-runs.js";
+import { getSessionDeletionState } from "./repositories/session-deletion-state.js";
 import * as sessionEntryRepository from "./repositories/session-entries.js";
 import * as sessionInputRepository from "./repositories/session-inputs.js";
 import * as sessionRepository from "./repositories/sessions.js";
@@ -246,6 +250,8 @@ export class SqliteSessionStore
       // 多个本地或远程 Agent 会共享同一个 session DB；timeout 必须在执行首条
       // PRAGMA 前生效，否则并发启动会在 migration prelude 直接抛 database is locked。
       this.db = new DatabaseSync(this.dbPath, { timeout: startupLockTimeoutMs });
+      // 官方留下删除凭据时，0025 的触发器会把写入换成可解释错误；守卫只包写语句。
+      guardSessionStoreWrites(this.db);
     } catch (error) {
       throw new SqliteSessionMigrationError(
         `Failed to open SQLite session database at ${this.dbPath}`,
@@ -258,7 +264,9 @@ export class SqliteSessionStore
     }
     try {
       if (startupToken !== deferredStartup)
-        runSqliteSessionMigrations(this.db, this.dbPath, startupLockTimeoutMs);
+        runSqliteSessionMigrations(this.db, this.dbPath, startupLockTimeoutMs, {
+          backupRootDir: options.backupRootDir,
+        });
     } catch (error) {
       try {
         this.db.close();
@@ -276,7 +284,10 @@ export class SqliteSessionStore
     // 未迁移的实例只保留在这个工厂内部；所有 Repo/业务只可能拿到 COMMIT 后的连接。
     const store = new SqliteSessionStore(options, deferredStartup);
     try {
-      await runSqliteSessionMigrationsAsync(store.db, store.dbPath, migrationOptions);
+      await runSqliteSessionMigrationsAsync(store.db, store.dbPath, {
+        ...migrationOptions,
+        backupRootDir: migrationOptions.backupRootDir ?? options.backupRootDir,
+      });
       return store;
     } catch (error) {
       // close 也可能因 IO 失败；迁移的原始 cause 才是用户应处理的原因。
@@ -355,7 +366,7 @@ export class SqliteSessionStore
         return child;
       }
 
-      const child = sessionRepository.createSession(this.db, input);
+      const child = sessionRepository.createSession(this.db, input, "fork");
       const now = Date.now();
       sessionEntryRepository.saveSessionEntry(this.db, {
         id: entryId,
@@ -412,7 +423,7 @@ export class SqliteSessionStore
       }
 
       assertForkBundleChildLocal(bundle);
-      const persistedChild = sessionRepository.createSession(this.db, child);
+      const persistedChild = sessionRepository.createSession(this.db, child, "fork");
       this.maybeThrowForkCommitFault("afterChild");
       for (const message of bundle.messages) {
         const messageSource = bundle.copySources?.messages[message.info.id];
@@ -587,6 +598,20 @@ export class SqliteSessionStore
 
   async listSessions(input: ListSessionsInput = {}): Promise<SessionInfo[]> {
     return sessionRepository.listSessions(this.db, input);
+  }
+
+  async getSessionDeletionState(
+    sessionID: SessionId,
+    options?: { skipActivity?: boolean },
+  ): Promise<SessionDeletionState | null> {
+    return getSessionDeletionState(this.db, sessionID, options);
+  }
+
+  async listLegacySessionDirectories(
+    workspaceID: WorkspaceId | null | undefined,
+    ownerProjectPath?: string,
+  ): Promise<string[]> {
+    return sessionRepository.listLegacySessionDirectories(this.db, workspaceID, ownerProjectPath);
   }
 
   async claimLegacySessionWorkspace(input: ClaimLegacySessionWorkspaceInput): Promise<number> {

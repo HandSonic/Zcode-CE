@@ -11,12 +11,12 @@ import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
  * 为什么必须改（旧口径是「本机 tab 并集 注册表」）：
  * ① 同一份数据在不同客户端列出不同集合（实测桌面 38 行、手机 23 行）；
  * ② 注册表补列行点击后会被 addTab 物化成 tab，随即被 tabKeys 过滤掉，
- *    用户看到的是「点击后消失」（docs/development/131-workspace-path-titled-entries.md 第 3 节）。
+ *    用户看到的是「点击后消失」（.local/reports/remote/workspace-path-titled-entries.md 第 3 节）。
  *
  * 两条不可动摇的约束：
  * ① 主序列只由注册表决定：行的存在与顺序都来自注册表条目（lastActivityAt 降序）。
  * ② 注册表缺口的 tab 必须补列在后面（见下方 gap tabs 一段）：实测本机有 3 个目录
- *    （/home/sixiao/aicode/fix/ZCode-CE、/tmp/pr1/ws、digital_ecosystemV2/）只存在于客户端设置，
+ *    （本仓库检出目录、/tmp/pr1/ws、digital_ecosystemV2/）只存在于客户端设置，
  *    任务索引库与会话库都没有它们。纯注册表枚举会让用户已经打开的工作区从侧栏消失。
  *    这是服务端枚举的已知缺口，不是「tab 决定枚举」：
  *    docs/development/workspace-registry.md 第 6 节「未实施项 3：只有会话、没有任务行的工作区尚不在册」；
@@ -80,26 +80,29 @@ function normalizeWorkspacePathKey(workspacePath: string): string {
 export function buildWorkspaceSidebarRows(params: {
   tabs: readonly WorkspaceTabState[];
   registryEntries: readonly WorkspaceRegistryEntry[];
+  hiddenKeys?: readonly string[];
   showAll: boolean;
 }): WorkspaceSidebarRow[] {
-  const tabByNormalizedPath = new Map<string, WorkspaceTabState>();
+  const hidden = params.hiddenKeys?.length ? new Set(params.hiddenKeys) : null;
+  const tabsByKey = new Map<string, WorkspaceTabState>();
   for (const tab of params.tabs) {
-    const normalizedPath = normalizeWorkspacePathKey(tab.workspacePath);
-    if (!tabByNormalizedPath.has(normalizedPath)) {
-      tabByNormalizedPath.set(normalizedPath, tab);
-    }
+    // 移除不关闭标签。缺口补列必须排除隐藏项，否则一次刷新就会把它补回；
+    // 远端只能按自己的完整身份匹配，不能按路径认领本机行或吞掉另一台远端。
+    const identity = tabIdentityOf(tab);
+    if (hidden?.has(identity ?? tab.workspacePath)) continue;
+    const key = identity ?? normalizeWorkspacePathKey(tab.workspacePath);
+    if (!tabsByKey.has(key)) tabsByKey.set(key, tab);
   }
 
   const rows: WorkspaceSidebarRow[] = [];
-  const listedNormalizedPaths = new Set<string>();
   // 主序列：注册表条目，按最近活动降序。远端条目排除的理由见 isLocallyOpenableRegistryEntry。
   const listedEntries = params.registryEntries
     .filter((entry) => isLocallyOpenableRegistryEntry(entry))
     .sort((left, right) => right.lastActivityAt - left.lastActivityAt);
   for (const entry of listedEntries) {
     const normalizedPath = normalizeWorkspacePathKey(entry.workspacePath);
-    const tab = tabByNormalizedPath.get(normalizedPath) ?? null;
-    listedNormalizedPaths.add(normalizedPath);
+    const tab = tabsByKey.get(normalizedPath) ?? null;
+    if (tab) tabsByKey.delete(normalizedPath);
     rows.push({
       workspaceKey: entry.workspaceKey,
       workspacePath: entry.workspacePath,
@@ -113,12 +116,7 @@ export function buildWorkspaceSidebarRows(params: {
   }
 
   // 注册表缺口：数据侧没有记录、但本客户端已经打开的工作区。见文件头 ②。
-  for (const tab of params.tabs) {
-    const normalizedPath = normalizeWorkspacePathKey(tab.workspacePath);
-    if (listedNormalizedPaths.has(normalizedPath)) {
-      continue;
-    }
-    listedNormalizedPaths.add(normalizedPath);
+  for (const tab of tabsByKey.values()) {
     const workspaceIdentity = tabIdentityOf(tab);
     rows.push({
       workspaceKey: buildTaskWorkspaceKey(tab.workspacePath, workspaceIdentity),

@@ -10,13 +10,18 @@ import {
   ResponseType,
 } from "./channels.shared.js";
 
+interface ChannelRequest {
+  type: RequestType.EventListen | RequestType.Promise;
+  id: number;
+  channelName: string;
+  name: string;
+  arg: unknown;
+}
+
 export class ChannelServer<TContext = string> implements IChannelServer<TContext>, IDisposable {
   private channels = new Map<string, IServerChannel<TContext>>();
   private activeRequests = new Map<number, IDisposable>();
-  private pendingRequests = new Map<
-    string,
-    { request: any; timer: ReturnType<typeof setTimeout> }[]
-  >();
+  private pendingRequests = new Map<string, Map<number, ChannelRequest>>();
   private protocolListener: IDisposable | null;
 
   constructor(
@@ -37,7 +42,9 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
 
   registerChannel(channelName: string, channel: IServerChannel<TContext>): void {
     this.channels.set(channelName, channel);
-    setTimeout(() => this.flushPendingRequests(channelName), 0);
+    if (this.pendingRequests.has(channelName)) {
+      setTimeout(() => this.flushPendingRequests(channelName), 0);
+    }
   }
 
   private sendResponse(response: IRawResponse): void {
@@ -48,6 +55,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       case ResponseType.PromiseSuccess:
       case ResponseType.PromiseError:
       case ResponseType.EventFire:
+      case ResponseType.EventError:
       case ResponseType.PromiseErrorObj:
         this.send([response.type, response.id], response.data);
         return;
@@ -66,9 +74,10 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
   }
 
   private onRawMessage(message: VSBuffer): void {
+    // 修复原因：同一 protocol 上还有反向 ChannelClient，对方发来的响应也会到这里；原来先解码消息体
+    // 再判断类型，每条响应都被完整解码两次。修法：先读消息头，只解码属于本端的请求体。
     const reader = new BufferReader(message);
     const header = deserialize(reader);
-    const body = deserialize(reader);
     const type = header[0] as RequestType;
 
     switch (type) {
@@ -78,7 +87,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
           id: header[1],
           channelName: header[2],
           name: header[3],
-          arg: body,
+          arg: deserialize(reader),
         });
         return;
       case RequestType.EventListen:
@@ -87,7 +96,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
           id: header[1],
           channelName: header[2],
           name: header[3],
-          arg: body,
+          arg: deserialize(reader),
         });
         return;
       case RequestType.PromiseCancel:
@@ -97,13 +106,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     }
   }
 
-  private onPromise(request: {
-    type: RequestType.Promise;
-    id: number;
-    channelName: string;
-    name: string;
-    arg: any;
-  }): void {
+  private onPromise(request: ChannelRequest): void {
     const channel = this.channels.get(request.channelName);
     if (!channel) {
       this.collectPendingRequest(request);
@@ -190,31 +193,40 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       });
   }
 
-  private onEventListen(request: {
-    type: RequestType.EventListen;
-    id: number;
-    channelName: string;
-    name: string;
-    arg: any;
-  }): void {
+  private onEventListen(request: ChannelRequest): void {
     const channel = this.channels.get(request.channelName);
     if (!channel) {
       this.collectPendingRequest(request);
       return;
     }
 
-    const disposable = channel.listen(
-      this.ctx,
-      request.name,
-      request.arg,
-    )((data) => {
+    try {
+      const disposable = channel.listen(
+        this.ctx,
+        request.name,
+        request.arg,
+      )((data) => {
+        this.sendResponse({
+          id: request.id,
+          data,
+          type: ResponseType.EventFire,
+        });
+      });
+      this.activeRequests.set(request.id, disposable);
+    } catch (error) {
+      // 根因：已结束的终端等资源会拒绝迟到订阅；该拒绝过去直接从 listen 抛出并冒泡到 onRawMessage 的
+      // 调用栈（协议 onMessage），在没有上层 catch 的场景会让整个 Host 进程退出。
+      // 修法：拒绝属于本次请求，回一帧独立的 EventError（旧客户端不会把它当业务事件），也不登记活动订阅。
       this.sendResponse({
         id: request.id,
-        data,
-        type: ResponseType.EventFire,
+        type: ResponseType.EventError,
+        data: {
+          name: error instanceof Error ? error.name : "Error",
+          message: error instanceof Error ? error.message : String(error),
+          ...(error instanceof Error && error.stack ? { stack: error.stack.split("\n") } : {}),
+        },
       });
-    });
-    this.activeRequests.set(request.id, disposable);
+    }
   }
 
   private disposeActiveRequest(id: number): void {
@@ -226,18 +238,19 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     this.activeRequests.delete(id);
   }
 
-  private collectPendingRequest(request: any): void {
-    const pendingRequests = this.pendingRequests.get(request.channelName) ?? [];
-    if (pendingRequests.length === 0) {
-      this.pendingRequests.set(request.channelName, pendingRequests);
+  private collectPendingRequest(request: ChannelRequest): void {
+    let pending = this.pendingRequests.get(request.channelName);
+    if (!pending) {
+      pending = new Map();
+      this.pendingRequests.set(request.channelName, pending);
     }
+    pending.set(request.id, request);
 
     const timer = setTimeout(() => {
       console.error(`Unknown channel: ${request.channelName}`);
-      if (request.type !== RequestType.Promise) {
-        return;
-      }
+      if (request.type !== RequestType.Promise) return;
 
+      this.disposeActiveRequest(request.id);
       this.sendResponse({
         id: request.id,
         data: {
@@ -249,7 +262,14 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       });
     }, this.timeoutDelay);
 
-    pendingRequests.push({ request, timer });
+    // 服务还没注册也可能先收到取消或断连；不能在 flush 时复活已退订的监听。
+    this.activeRequests.set(request.id, {
+      dispose: () => {
+        clearTimeout(timer);
+        pending.delete(request.id);
+        if (pending.size === 0) this.pendingRequests.delete(request.channelName);
+      },
+    });
   }
 
   private flushPendingRequests(channelName: string): void {
@@ -258,8 +278,8 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       return;
     }
 
-    for (const { request, timer } of requests) {
-      clearTimeout(timer);
+    for (const request of requests.values()) {
+      this.disposeActiveRequest(request.id);
       switch (request.type) {
         case RequestType.Promise:
           this.onPromise(request);
@@ -269,7 +289,6 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
           break;
       }
     }
-    this.pendingRequests.delete(channelName);
   }
 
   dispose(): void {

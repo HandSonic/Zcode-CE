@@ -36,6 +36,7 @@ import { usePluginManagementStore } from "@/store/pluginManagementStore.js";
 import { SettingsBadge, SettingsGroupCard, SettingsRow } from "@/settings/SettingsPageParts.js";
 import { StatusDot, type StatusDotTone } from "@/settings/StatusDot.js";
 import { supportsLocalMacCuaPermissionOnboarding } from "@/lib/cuaPlatform.js";
+import { resolvePluginStoreErrorMessage } from "@/lib/pluginStoreError.js";
 import { runAfterSuccessfulPluginEnabledChange } from "@/settings/pluginEnabledChange.js";
 import { createCuaPermissionOnboardingOperationId } from "@/lib/cuaPermissionOnboardingOperation.js";
 import { waitForAccessibilityNotStale } from "@/settings/cuaPermissionRestartVerify.js";
@@ -218,9 +219,10 @@ export function ComputerUseSection({
   // 启用失败：只看归属自己的失败。共享 error 字段会被无关插件操作的失败污染，
   // 把它当成「电脑控制启用失败」会给出错误的操作建议。
   const pluginEnableFailed = lastFailedPluginId === ZCODE_CUA_OFFICIAL_PLUGIN_ID;
+  const resolvedPluginStoreError = resolvePluginStoreErrorMessage(intl, pluginStoreError);
   const pluginEnableFailureMessage =
-    pluginEnableFailed && pluginStoreError
-      ? pluginStoreError
+    pluginEnableFailed && resolvedPluginStoreError
+      ? resolvedPluginStoreError
       : pluginEnableFailed
         ? intl.formatMessage({ id: "settings.computerUse.pluginState.enableFailedFallback" })
         : null;
@@ -680,7 +682,7 @@ export function ComputerUseSection({
       </Button>
       {verifyTimedOut && !restarting ? (
         <div className="flex flex-col items-start gap-1">
-          <span className="text-xs text-foreground-subtlest">
+          <span className="text-ui-xs text-foreground-subtlest">
             {intl.formatMessage({ id: "cuaPermission.modal.relaunchAppHint" })}
           </span>
           <Button type="button" variant="ghost" size="sm" onClick={() => void onRelaunchApp()}>
@@ -930,7 +932,7 @@ export function ComputerUseSection({
           必须显式告知能力边界，而不是让用户以为「开了就能用」。
           该提示与启用态无关——未启用时也要先讲清楚门槛。 */}
       {supportsLocalLinuxWorkspace ? (
-        <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
+        <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-ui-sm text-warning">
           <p className="font-medium">
             {intl.formatMessage({ id: "settings.computerUse.experimental.title" })}
           </p>
@@ -946,7 +948,7 @@ export function ComputerUseSection({
           {/* macOS 版本低于 CUA Helper 承诺地板时，授权在低版本系统上无法完成
               （Helper 被 LaunchServices -10825 拒启），整卡替换为升级提示。 */}
           {macOsBelowCuaFloor ? (
-            <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
+            <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-ui-sm text-warning">
               <p className="font-medium">
                 {intl.formatMessage(
                   { id: "cuaPermission.osFloorTitle" },

@@ -1,4 +1,7 @@
+// Modified by ZCode: 按 82a618d4 的持久终态构造冷列表；未知结果只保留兼容 phase。
+import { joinMessageTextBlocks } from "../message-text.js";
 import { readBackgroundBashOutputFromOwner } from "./background-work-owner.js";
+import { normalizeStoredTitleSource, reconcileStoredSessions } from "./sessions-index-reconcile.js";
 // v4 网关 binder。
 // 定位：ConversationV4Gateway 是域无关的通道运行时，本文件把它绑到协议服务器上下文：
 // - 帧出口 = context.notify（stdio NDJSON notification，与旧 session/event 同一条管道并存）；
@@ -24,7 +27,6 @@ import {
   type ConversationInputIntent,
   type V4ConversationFileChangesResult,
   type V4ConversationFileRewindPreviewResult,
-  type SessionSummary,
 } from "@zcode/shared/zcode-protocol-v4";
 import { V4CommandExecutor } from "../zcode-protocol-v4/commands/executor.js";
 import { V4QueuePromotionLeaseUnavailableError } from "../zcode-protocol-v4/commands/handlers/queue.js";
@@ -83,6 +85,21 @@ import type {
 } from "@zcode/contracts";
 import { HYDRATION_TRACE_ID } from "../zcode-protocol-v4/projection-state.js";
 import { resolveWorkspaceRefFromId } from "./mapper.js";
+import {
+  listProjectSessions,
+  protocolSessionProject,
+  readProjectSession,
+  sameProject,
+} from "../app/session-ownership.js";
+import {
+  assertSessionAccess,
+  captureSessionGeneration,
+  closeOwnedSession,
+  deletionPreflight,
+  hasSessionActivity,
+  requestProject,
+  sessionUnavailable,
+} from "./session-access.js";
 import { buildLiveWorkspaceConfigStateV4 } from "./v4-workspace-config.js";
 import {
   hasSessionModelProvider,
@@ -102,14 +119,6 @@ import type {
   ZCodeProtocolSessionRecord,
 } from "./server-types.js";
 import { createProtocolLogger } from "./server-types.js";
-
-function normalizeStoredTitleSource(
-  source: string | undefined,
-): NonNullable<SessionSummary["titleSource"]> {
-  if (source === "custom") return "custom";
-  if (source === "default") return "default";
-  return "generated";
-}
 
 function sessionUsageSeedFromRuntimeContextUsage(
   contextUsage: ZCodeSessionContextUsage | undefined,
@@ -244,9 +253,12 @@ async function resolveConversationBackingRecord(
   // 文件摘要只需要共享 event/artifact store，因此通过持久化 parentID 找到父 record 作为
   // artifact reader，读取事件时仍显式使用 childSessionId；不能为了只读查询 cold resume
   // 第二个 child runtime。
-  const stored = await context.deps.sessionStore?.getSession(sessionId as SessionId);
-  const parentSessionId = stored?.parentID ? String(stored.parentID) : null;
-  return parentSessionId ? context.sessions.get(parentSessionId) : undefined;
+  const store = context.deps.sessionStore;
+  if (!store) return undefined;
+  const project = await requestProject(context);
+  const stored = await readProjectSession(store, sessionId, project, context.deps.env);
+  const parent = stored?.parentID ? context.sessions.get(stored.parentID) : undefined;
+  return parent && sameProject(parent.workspace, project) ? parent : undefined;
 }
 
 async function previewConversationFileRewind(
@@ -577,16 +589,20 @@ export function createConversationV4Gateway(
   const persistentCommands = new PersistentCommandIndex({
     loadSession: async (sessionId) => {
       const live = context.sessions.get(sessionId);
-      const stored = await context.deps.sessionStore?.getSession(sessionId as SessionId);
-      if (!live && !stored) return null;
-      const workspacePath = live?.workspace.workspacePath ?? stored?.directory;
-      if (!workspacePath) return null;
-      const workspaceIdentity = live?.workspace.workspaceIdentity ?? stored?.workspaceID;
-      const facts = context.deps.sessionStore
-        ? await loadPersistentCommandFacts(context.deps.sessionStore, sessionId as SessionId, {
-            discardAdmittedOnLoad: !live,
-          })
-        : undefined;
+      const project = live?.workspace ?? (await requestProject(context));
+      const store = context.deps.sessionStore;
+      const stored =
+        store && (await readProjectSession(store, sessionId, project, context.deps.env));
+      if ((!stored && !live) || live !== context.sessions.get(sessionId)) return null;
+      // 草稿没有命令历史；同 ID 的旧行、删除凭据都不能作为它的事实来源。
+      if (live && live.app.runtime.isSessionPersisted() !== Boolean(stored)) return null;
+      const { workspacePath, workspaceIdentity } = project;
+      const facts =
+        stored && store
+          ? await loadPersistentCommandFacts(store, sessionId as SessionId, {
+              discardAdmittedOnLoad: !live,
+            })
+          : undefined;
       return {
         workspacePath,
         ...(workspaceIdentity ? { workspaceIdentity: String(workspaceIdentity) } : {}),
@@ -955,7 +971,8 @@ export function createConversationV4Gateway(
         throw new Error("fault.command.persistentFactSessionNotFound");
       }
       await savePersistentCommandFact(store, sessionId as SessionId, source, ack, metadata);
-      const workspacePath = live?.workspace.workspacePath ?? stored?.directory;
+      const workspacePath =
+        live?.workspace.workspacePath ?? stored?.ownerProjectPath ?? stored?.directory;
       if (!workspacePath) throw new Error("fault.command.persistentFactWorkspaceMissing");
       const workspaceIdentity = live?.workspace.workspaceIdentity ?? stored?.workspaceID;
       await persistentCommands.record(
@@ -1035,13 +1052,8 @@ export function createConversationV4Gateway(
       if (assistantInfo?.role !== "assistant") return null;
       const user = messages.find((message) => message.info.id === assistantInfo.parentID);
       if (!user || user.info.role !== "user") return null;
-      const text = user.parts
-        .filter(
-          (part): part is Extract<(typeof user.parts)[number], { type: "text" }> =>
-            part.type === "text" && part.ignored !== true,
-        )
-        .map((part) => part.text)
-        .join("");
+      // 多文字块用户消息曾在这里被直接拼接：retryTurn 重发时会拿到粘成一句的 prompt。
+      const text = joinMessageTextBlocks(user.parts);
       return text.length > 0 ? text : null;
     },
     setAssistantFeedback: async (sessionId, input) => {
@@ -1083,28 +1095,22 @@ export function createConversationV4Gateway(
       await afterStateMutation(context, record as ZCodeProtocolSessionRecord, reason);
       await autoDrainV4QueueIfReady(record as ZCodeProtocolSessionRecord);
     },
-    // deleteSession 的执行面：内联旧 closeSession op 的 4 步（不 import 旧 op——
-    // 语义与 server-operations.ts closeSession 对齐，随会话注册表归 v4 后收编）。
-    closeSession: async (sessionId) => {
+    closeSession: async (sessionId, workspaceId, commandId) => {
       const record = context.sessions.get(sessionId);
-      if (!record) {
-        // handler 已校验存在性；此处只兜并发竞态（重复删除幂等成功）。
-        return;
-      }
-      record.unsubscribe?.();
-      await record.app.close?.();
-      // v4 通道：会话关闭同时清 publisher / 订阅调度；重开会话走 snapshot 冷启动。
-      // disposeSession 必须在注册表删除之前调用——
-      // gateway 靠 getSessionWorkspaceId（读 context.sessions）定位 workspace 才能把
-      // session.removed 推给 sessions-index 订阅者；先 delete 再 dispose 时 workspaceId
-      // 恒为 null，删除会话后侧栏列表项永不消失（e2e conversation-session-v4-sidebar 抓出）。
-      context.v4Gateway?.disposeSession(sessionId);
-      context.sessions.delete(sessionId);
+      if (!record) throw sessionUnavailable();
+      await closeOwnedSession(
+        context,
+        record,
+        workspaceId ? resolveWorkspaceRefFromId(workspaceId) : undefined,
+        commandId,
+      );
+      persistentCommands.invalidate(sessionId);
     },
     // createSession 的执行面：record 建立/事件接线/catalog 同步/失败自清理全在旧
     // createSession op 内（半初始化 record 的回收顺序修过 bug，不重复实现）。
     // 语义决策（draft persistence / firstInput 走原生 prompt turn）在原生 handler。
     createSessionRecord: async ({
+      additionalDirectories,
       workspaceId,
       mcpServers,
       offPeakToolEnabled,
@@ -1120,6 +1126,9 @@ export function createConversationV4Gateway(
       // shared parser 统一兼容 WSL legacy 与显式 user identity；非远程格式继续按
       // 本地 workspacePath 处理。
       const created = await createSessionRecordForV4(context, {
+        // X16：与 legacy session/create 等价透传——附加目录决定环境 prompt 与技能/命令发现，
+        // 缺了它 V4 创建的会话比 legacy 少一段上下文。
+        ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
         workspace: resolveWorkspaceRefFromId(workspaceId),
         // 一律 deferred（draft 不进 sqlite）；提升时机归原生 prompt-turn。
         persistence: "deferred",
@@ -1355,10 +1364,8 @@ export function createConversationV4Gateway(
     workspaceId: string,
     legacyTaskIds?: readonly string[],
   ) => {
-    // 未加载会话的轻量摘要：store 元信息 → SessionSummary（phase 取空闲完成态默认、
-    // sessionEnded=true 对齐 「成功轮收口即 true」口径；加载后的准确
-    // phase/preview/backgroundWork 由 gateway 用 live 投影覆盖）。
-    // workspaceKey 的本地 fallback = workspacePath，故用它作 listSessions 的 directory 过滤。
+    // 未加载的旧行没有终态。旧 phase 没有 unknown，保留其空闲占位以免历史会话消失；
+    // 索引只认明确的 lastOutcome，加载后的活动状态由 gateway 的 live 投影覆盖。
     if (!context.deps.sessionStore) return [];
     try {
       // 远端 sessions-index 的 workspaceId 是隔离 identity，而 session store 的
@@ -1366,7 +1373,7 @@ export function createConversationV4Gateway(
       // authority 的会话会被误标成当前 workspace。legacy 空 identity 不能只凭路径
       // claim，只允许使用 host task-index 给出的精确 taskId 归属证明。
       const parsedRemote = parseRemoteWorkspaceIdentity(workspaceId);
-      const persistedWorkspacePath = parsedRemote?.workspacePath ?? workspaceId;
+      const project = await requestProject(context, resolveWorkspaceRefFromId(workspaceId));
       if (
         parsedRemote &&
         legacyTaskIds &&
@@ -1376,7 +1383,7 @@ export function createConversationV4Gateway(
         try {
           const claimedCount = await context.deps.sessionStore.claimLegacySessionWorkspace({
             sessionIDs: legacyTaskIds as SessionId[],
-            directory: persistedWorkspacePath,
+            directory: project.workspacePath,
             workspaceID: workspaceId as WorkspaceId,
           });
           if (claimedCount > 0) {
@@ -1398,23 +1405,32 @@ export function createConversationV4Gateway(
           });
         }
       }
-      const stored = await context.deps.sessionStore.listSessions({
-        directory: persistedWorkspacePath,
-        includeArchived: false,
-        limit: 200,
-        // parentID 只表达会话层级，不能作为左侧任务 membership。
-        // 显式 fork 必然带 parentID，但重启后仍应由 taskType 投影进 sessions-index。
-        taskTypes: [...TASK_LIST_SESSION_TYPES],
-        workspaceID: parsedRemote ? (workspaceId as WorkspaceId) : null,
-      });
+      const stored = await listProjectSessions(
+        context.deps.sessionStore,
+        project,
+        context.deps.env,
+        {
+          includeArchived: false,
+          limit: 200,
+          // parentID 只表达会话层级，不能作为左侧任务 membership。
+          // 显式 fork 必然带 parentID，但重启后仍应由 taskType 投影进 sessions-index。
+          taskTypes: [...TASK_LIST_SESSION_TYPES],
+        },
+      );
       return stored.map((session) => ({
         sessionId: String(session.id),
         workspaceId,
         ...(session.parentID ? { parentSessionId: String(session.parentID) } : {}),
         title: session.title ?? "",
         titleSource: normalizeStoredTitleSource(session.titleSource),
-        phase: "completedSuccess" as const,
-        sessionEnded: true,
+        ...(session.lastOutcome ? { lastOutcome: session.lastOutcome } : {}),
+        phase:
+          session.lastOutcome === "error"
+            ? ("error" as const)
+            : session.lastOutcome === "interrupted"
+              ? ("completedInterrupted" as const)
+              : ("completedSuccess" as const),
+        sessionEnded: session.lastOutcome !== "error",
         hasBackgroundWork: false,
         lastActivityAt: session.time?.updated ?? 0,
         createdAt: session.time?.created ?? 0,
@@ -1431,6 +1447,19 @@ export function createConversationV4Gateway(
   return new ConversationV4Gateway({
     cliVersion: context.deps.version,
     sessionExists: (sessionId) => context.sessions.has(sessionId),
+    assertSessionAccess: (sessionId, workspace) =>
+      assertSessionAccess(context, sessionId, workspace),
+    captureSessionClose: async (sessionId, workspaceId) => {
+      const record = context.sessions.get(sessionId);
+      if (!record || hasSessionActivity(context, sessionId)) return null;
+      const unchanged = captureSessionGeneration(context, sessionId);
+      const project = await protocolSessionProject(
+        workspaceId ? resolveWorkspaceRefFromId(workspaceId) : undefined,
+        context.deps.cwd,
+        context.deps.env,
+      );
+      return project && sameProject(record.workspace, project) && unchanged() ? unchanged : null;
+    },
     onDebug: (message) => log?.debug(message),
     // 队列授权位复位（spec 130 §4.6）后的重评入口：与 onTargetCompleted 落到同一个
     // autoDrainV4QueueIfReady。legacy session/setModel 路径（server-operations.ts）没有
@@ -1467,6 +1496,7 @@ export function createConversationV4Gateway(
       sessionId,
       resumeThoughtLevel,
       workspace?: ZCodeWorkspaceRef,
+      additionalDirectories?: string[],
     ) => {
       const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
       if (!persisted) {
@@ -1482,9 +1512,11 @@ export function createConversationV4Gateway(
         context,
         {
           sessionId,
-          // session.path 可能是规范化后的执行 cwd，不能覆盖当前 attachment
-          // 已知的 workspace 身份。旧 session 没有 attachment 上下文时仍走原有持久化回退。
+          // 缺省只信启动时的工作区绑定，不能用目标行自己的目录代替请求凭据。
           ...(workspace ? { workspace } : {}),
+          // X16/Y19：冷恢复要把附加目录一起带回 runtime，否则重启后模型可见范围缩小。
+          // 只透传宿主显式给出的值：缺席 = 旧宿主，保持原有恢复结果。
+          ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
           ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
         },
         { reusePersistedMessages: true },
@@ -1570,19 +1602,43 @@ export function createConversationV4Gateway(
         ...(record.parentSessionId ? { parentSessionId: String(record.parentSessionId) } : {}),
       };
     },
-    listWorkspaceSessionIds: (workspaceId) =>
-      [...context.sessions.values()]
-        .filter(
-          (record) =>
-            isTaskListSessionType(record.taskType) && record.workspace.workspaceKey === workspaceId,
+    listWorkspaceSessionIds: (workspaceId, stored) => {
+      const ids: string[] = [];
+      if (context.sessions.size === 0) return ids;
+      const visible = new Set(stored.map((session) => session.sessionId));
+      for (const record of context.sessions.values()) {
+        if (
+          !isTaskListSessionType(record.taskType) ||
+          record.workspace.workspaceKey !== workspaceId ||
+          record.persistence === "deferred"
         )
-        .map((record) => record.app.sessionId),
+          continue;
+        // 冷查询排除的软删、归档或异属行不能借暖投影再次出现在列表。
+        if (visible.has(record.app.sessionId) || !record.app.runtime.isSessionPersisted()) {
+          ids.push(record.app.sessionId);
+        }
+      }
+      return ids;
+    },
     // draft 判定：deferred = 未发首条输入（prompt-turn 首发提升为 immediate）。
     // 旧 workspace prepare 预建的 deferred 会话不得以「新任务」漏进侧栏列表。
     isDraftSession: (sessionId) => context.sessions.get(sessionId)?.persistence === "deferred",
     // ── workspace-config hook（配置目录订阅种子；live session 快路径，避免临时 app）──
     getWorkspaceConfig: (workspaceId) => buildLiveWorkspaceConfigStateV4(context, workspaceId),
     getStoredSessionSummaries: loadStoredSessionSummaries,
+    // 预检仅附加活动判断，不做旧绑定修复、实例激活或索引写入。
+    reconcileSessions: async ({ workspaceId, sessionIds, checkDeletion }) => {
+      const store = context.deps.sessionStore;
+      if (!store) throw new Error("Session store is unavailable");
+      return reconcileStoredSessions({
+        store,
+        workspaceId,
+        sessionIds,
+        checkDeletion,
+        env: context.deps.env,
+        deletionPreflight: (sessionId) => deletionPreflight(context, sessionId),
+      });
+    },
     refreshLegacySessionSummaries: (workspaceId, legacyTaskIds) =>
       parseRemoteWorkspaceIdentity(workspaceId)
         ? loadStoredSessionSummaries(workspaceId, legacyTaskIds)
@@ -1594,6 +1650,16 @@ export function createConversationV4Gateway(
         ? nativeExecutor.execute(envelope, admission)
         : Promise.reject(new V4CommandNotImplementedError(envelope.type)),
     admitCommandInput: async (envelope, admission) => {
+      if (
+        envelope.sessionId &&
+        (envelope.type === "forkAssistant" ||
+          envelope.type === "createSelectionSideSession" ||
+          envelope.type === "editUserQuery")
+      ) {
+        const parent = context.sessions.get(envelope.sessionId);
+        if (!parent) throw sessionUnavailable();
+        await assertSessionAccess(context, envelope.sessionId, parent.workspace);
+      }
       // 仅隐藏 composer 不能阻止旧 child 标签页续聊。类型准入必须早于
       // ledger/输入历史写入；detached child 没有 record 时只查元数据，不激活第二个 runtime。
       if (

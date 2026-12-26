@@ -63,6 +63,8 @@ export function resolvedPathReferenceAttachment(
       recoverability: "metadata_only",
       sizeBytes: options.sizeBytes,
       storageKind: "local_ref",
+      // 原说明只存在于 contentBlock 时，冷恢复会丢失降级原因和读取提示，改变模型历史前缀。
+      pathReferenceText: content,
     },
     mime,
     source: options.source,
@@ -75,7 +77,8 @@ export function isDataOrArtifactUrl(content: string): boolean {
 }
 
 export function isTextLikePath(path: string): boolean {
-  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|ts|tsx|txt|xml|yaml|yml)$/iu.test(
+  // 桌面和远端暂存按路径读取；遗漏 .mts/.cts 会让同一份源码在 Web 可读、路径提交却只剩二进制引用。
+  return /\.(cjs|conf|cpp|cs|css|csv|go|h|hpp|html|ini|java|js|json|jsx|log|md|mjs|py|rs|sh|sql|toml|[cm]?ts|tsx|txt|xml|yaml|yml)$/iu.test(
     path,
   );
 }

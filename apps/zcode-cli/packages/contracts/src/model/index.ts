@@ -1,7 +1,10 @@
+// Modified by ZCode: 自上游 zai-org/ZCode v3.18.2 (fec97590, Apache-2.0) 并入本波数据完整性与
+// 内容块顺序修复（会话行逐行降级 / blockIndex / 迁移 0023–0026 / schema_too_new 守卫）。
 // ============================================================
 // Model Protocol - provider-neutral model contracts
 // ============================================================
 
+import type { ModelToolReferenceContentBlock } from "../tools/tool-search.js";
 import type { QueryId, SessionId, TraceId, TurnId } from "../interfaces/shared.js";
 import type {
   ProviderNativeToolSpec,
@@ -319,11 +322,21 @@ export function createModelId(modelId: string): ModelId {
 
 export type ModelMessageRole = "system" | "user" | "assistant" | "tool";
 
+/** 模型服务端的终态，属于同一个 assistant，不产生本地 tool 回复。 */
+export interface ModelProviderToolResult {
+  output: unknown;
+  isError?: boolean;
+  blockIndex?: number;
+}
+
 export interface ModelToolCall {
   id: string;
   name: string;
   input: unknown;
   providerExecuted?: boolean;
+  providerResult?: ModelProviderToolResult;
+  /** 本次模型响应内的块到达序号，与 text / reasoning 块共用序号空间；旧数据可缺失。 */
+  blockIndex?: number;
 }
 
 export type AttachmentKind = "local_file" | "resource" | "inline";
@@ -342,12 +355,16 @@ export interface AttachmentRef {
 export interface ModelTextContentBlock {
   type: "text";
   text: string;
+  /** assistant 块到达序号，只用于请求投影排序，不进入 provider 请求。 */
+  blockIndex?: number;
 }
 
 export interface ModelReasoningContentBlock {
   type: "reasoning";
   text: string;
   providerOptions?: Record<string, unknown>;
+  /** assistant 块到达序号，只用于请求投影排序，不进入 provider 请求。 */
+  blockIndex?: number;
 }
 
 export interface ModelImageContentBlock {
@@ -384,6 +401,9 @@ export interface ModelResourceLinkContentBlock {
 }
 
 export type ModelMessageContentBlock =
+  // tool_reference 只出现在 ToolSearch 的工具结果里：native 交给 provider 展开 schema，
+  // local 由 core 投影成 <functions> 文本；它不能退化成普通字符串，否则重试会丢引用。
+  | ModelToolReferenceContentBlock
   | ModelTextContentBlock
   | ModelReasoningContentBlock
   | ModelImageContentBlock
@@ -423,6 +443,8 @@ export function modelMessageContentBlockToText(block: ModelMessageContentBlock):
       return block.text;
     case "reasoning":
       return "";
+    case "tool_reference":
+      return block.toolName;
     case "image":
       return attachmentPlaceholder("Attached", block.mediaType, block.source?.placeholder);
     case "video":
@@ -443,6 +465,26 @@ function attachmentPlaceholder(prefix: string, mediaType: string, name?: string)
   return name && name.length > 0 ? `[${prefix} ${mediaType}: ${name}]` : `[${prefix} ${mediaType}]`;
 }
 
+/**
+ * blockIndex 是否合法（非负整数）。库、runtime、请求投影判定「有序」都用它，三层结论才一致。
+ * null、负数、小数都按缺失处理。
+ */
+export function isBlockIndex(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * 每一项的序号都合法（isBlockIndex）时，返回按序号稳定排序的新数组；
+ * 有任何一项缺失或非法时返回 undefined，由调用方决定退回哪种顺序。
+ */
+export function sortByCompleteIndex<T>(
+  items: readonly T[],
+  indexOf: (item: T) => unknown,
+): T[] | undefined {
+  if (!items.every((item) => isBlockIndex(indexOf(item)))) return undefined;
+  return [...items].sort((left, right) => (indexOf(left) as number) - (indexOf(right) as number));
+}
+
 export interface ModelToolExecutionContext {
   toolCallId: string;
   abortSignal?: AbortSignal;
@@ -460,6 +502,8 @@ export type ModelToolSideEffectScope =
   | "userInteraction";
 
 export interface ModelToolContract {
+  /** provider 侧延迟加载声明：native 模式下由 adapter 转成 anthropic deferLoading。 */
+  deferLoading?: boolean;
   name: string;
   description?: string;
   capability?: string;
@@ -634,6 +678,8 @@ export interface ModelRequestSettings {
 }
 
 export interface ModelTextRequest extends ModelRequestSettings {
+  /** native 模式：adapter 据此注入 anthropic-beta 头并允许 deferLoading / tool_reference。 */
+  toolSearchEnabled?: boolean;
   messages: ModelInputMessage[];
   tools?: ModelToolContract[];
   toolChoice?: ModelToolChoice;
@@ -692,17 +738,18 @@ export interface ModelSource {
   providerMetadata?: Record<string, unknown>;
 }
 
-export interface ModelToolResult {
+export interface ModelToolResult extends ModelProviderToolResult {
   id: string;
   name: string;
   input: unknown;
-  output: unknown;
   providerExecuted?: boolean;
   providerMetadata?: Record<string, unknown>;
 }
 
 export interface ModelTextResult {
   text: string;
+  /** 按到达顺序的文字块，每块带 blockIndex；`text` 仍是所有文字块直接拼接。 */
+  textBlocks?: ModelTextContentBlock[];
   finishReason: string;
   usage: ModelUsage;
   reasoning?: ModelReasoningContentBlock[];
@@ -798,6 +845,10 @@ export type ModelStreamEvent =
       toolCall: ModelToolCall;
     }
   | {
+      type: "tool_result";
+      toolResult: ModelToolResult;
+    }
+  | {
       type: "finish";
       finishReason: string;
       providerMetadata?: Record<string, unknown>;
@@ -844,6 +895,17 @@ const attachmentRefJsonSchema = {
 
 const modelMessageContentBlockJsonSchema = {
   oneOf: [
+    // 工具搜索（F14）结果里的引用块：持久化与回放按同一 schema 校验，缺这一支会让
+    // 含 tool_reference 的历史在恢复时判为非法。
+    {
+      type: "object",
+      required: ["type", "toolName"],
+      additionalProperties: false,
+      properties: {
+        type: { enum: ["tool_reference"] },
+        toolName: { type: "string", minLength: 1 },
+      },
+    },
     {
       type: "object",
       required: ["type", "text"],
@@ -851,6 +913,7 @@ const modelMessageContentBlockJsonSchema = {
       properties: {
         type: { enum: ["text"] },
         text: { type: "string" },
+        blockIndex: { type: "integer", minimum: 0 },
       },
     },
     {
@@ -861,6 +924,7 @@ const modelMessageContentBlockJsonSchema = {
         type: { enum: ["reasoning"] },
         text: { type: "string" },
         providerOptions: { type: "object" },
+        blockIndex: { type: "integer", minimum: 0 },
       },
     },
     {

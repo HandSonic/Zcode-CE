@@ -43,6 +43,7 @@ import {
   type ErrorAttribution,
   type WorkflowLaunchMeta,
 } from "@zcode/shared/zcode-protocol-v4";
+import { joinMessageTextBlocks } from "../message-text.js";
 import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
 import { HYDRATION_TRACE_ID } from "./projection-state.js";
 
@@ -132,7 +133,15 @@ function isProviderContextOnlyAssistant(message: MessageWithParts): boolean {
   );
 }
 
+// 一条消息可以有多个文字块（blockIndex 落地后每块一个 text part）。直接拼接会把块边界
+// 粘掉：冷恢复合成 TurnStarted.input 时，多块用户的正文会变成 "ab" 而不是两段，翻新模型
+// 重试的 prompt 也跟着走样。展示用途统一走 joinMessageTextBlocks（单块结果逐字节不变）。
 function textOfMessage(parts: readonly MessagePart[]): string {
+  return joinMessageTextBlocks(parts);
+}
+
+// 维护命令识别（/compact）比对的是命令原文，块间空行会改变原文形态，因此仍直接拼接。
+function commandTextOfMessage(parts: readonly MessagePart[]): string {
   return parts
     .filter(
       (part): part is Extract<MessagePart, { type: "text" }> =>
@@ -734,9 +743,12 @@ function synthesizeToolPart(
     return { resultType: "success", toolCallCount: 0 };
   }
   const toolCallId = part.callID;
-  const persistedMetadata = parseCompletedToolPartMetadata(
-    "metadata" in part.state ? part.state.metadata : part.metadata,
-  );
+  const toolCallCount = part.providerExecuted ? 0 : 1;
+  const persistedMetadata = part.providerExecuted
+    ? undefined
+    : parseCompletedToolPartMetadata(
+        "metadata" in part.state ? part.state.metadata : part.metadata,
+      );
   push(
     SessionEventType.ToolCallScheduled,
     {
@@ -745,16 +757,16 @@ function synthesizeToolPart(
       toolName: part.tool,
       input: part.state.input,
       ...(persistedMetadata?.display ? { display: persistedMetadata.display } : {}),
-      schedule: stableToolSchedule(toolCallId),
+      ...(part.providerExecuted ? { providerExecuted: true } : {}),
+      schedule: part.providerExecuted
+        ? { executionOrder: [], parallelGroups: [] }
+        : stableToolSchedule(toolCallId),
     },
     turnId,
   );
 
-  const started =
-    part.state.status === "running" ||
-    part.state.status === "completed" ||
-    part.state.status === "error";
-  if (started) {
+  // 服务端调用没有本地执行阶段；按名称补 Agent 生命周期会在冷恢复时凭空生成子会话。
+  if (!part.providerExecuted && part.state.status !== "pending") {
     push(
       SessionEventType.ToolCallStarted,
       {
@@ -769,11 +781,10 @@ function synthesizeToolPart(
       },
       turnId,
     );
-  }
-
-  const subagentInfo = subagentInfoFromToolPart(part);
-  if (subagentInfo && started) {
-    synthesizeSubagentLifecycle(subagentInfo, subagentStatusFromToolPart(part), push, turnId);
+    const subagentInfo = subagentInfoFromToolPart(part);
+    if (subagentInfo) {
+      synthesizeSubagentLifecycle(subagentInfo, subagentStatusFromToolPart(part), push, turnId);
+    }
   }
 
   if (part.state.status === "completed") {
@@ -790,7 +801,7 @@ function synthesizeToolPart(
       },
       turnId,
     );
-    return { resultType: "success", toolCallCount: 1 };
+    return { resultType: "success", toolCallCount };
   }
 
   if (part.state.status === "error") {
@@ -810,12 +821,12 @@ function synthesizeToolPart(
       },
       turnId,
     );
-    return { resultType: "success", toolCallCount: 1 };
+    return { resultType: "success", toolCallCount };
   }
 
   // CLI 重启后无法证明历史 pending/running 工具仍在运行，不能把
   // active work / stop 按钮复活；让 TurnComplete(cancelled) 统一收口成只读历史。
-  return { resultType: "cancelled", toolCallCount: 1 };
+  return { resultType: "cancelled", toolCallCount };
 }
 
 function synthesizeCompactPart(
@@ -1326,7 +1337,7 @@ function isLegacyCompactMaintenanceInput(
   // 只修复缺 canonical policy 的旧数据；显式 user-visible `/compact` 必须原样下发，
   // UI 不得再靠文本覆盖 CLI visibility authority。
   if (message.info.visibility !== undefined || message.info.semantics !== undefined) return false;
-  const text = textOfMessage(message.parts).trim();
+  const text = commandTextOfMessage(message.parts).trim();
   if (text !== "/compact" && !text.startsWith("/compact ")) return false;
   if (!nextMessage || nextMessage.info.role !== "assistant") return false;
   return nextMessage.parts.some(
