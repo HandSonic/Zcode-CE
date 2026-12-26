@@ -114,9 +114,14 @@ export async function githubApi(
 }
 
 export function releasePatchPaths(cwd, config, tag) {
-  const base = resolve(cwd, config.patchFile);
+  // 4.2 移除了 3.x 的搜索归档脚本。按 tag 选择旧版适配，不能忽略补丁冲突。
+  const major = tag.replace(/^v/, "").split(".")[0];
+  const paths = [resolve(cwd, config.patchFile)];
+  const compatibility = config.majorPatches?.[major];
+  if (compatibility) paths.push(resolve(cwd, compatibility));
   const backport = config.releasePatches?.[tag];
-  return backport ? [base, resolve(cwd, backport)] : [base];
+  if (backport) paths.push(resolve(cwd, backport));
+  return paths;
 }
 
 export async function releasePatchDigest(paths) {

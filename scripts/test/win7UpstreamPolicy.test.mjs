@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import test from "node:test";
-import { pendingReleases, releaseTagName } from "../sync-win7-upstream.mjs";
+import { pendingReleases, releasePatchPaths, releaseTagName } from "../sync-win7-upstream.mjs";
 
 const formal = (id, tag, published_at, extra = {}) => ({
   id,
@@ -20,6 +21,22 @@ test("版本tag产生隔离的Win7标签，拒绝main和不合法的Git版本名
   for (const tag of ["main", "v../1.2.3", "--v1.2.3", "v1.2", "v1.2.3/extra"]) {
     assert.throws(() => releaseTagName(tag), undefined, tag);
   }
+});
+
+test("旧搜索解压修复仅用于 3.x，且在指定 tag 的 ASAR 回移之前应用", async () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const config = JSON.parse(await readFile(resolve(root, "config/windows7-release.json"), "utf8"));
+  const patches = (tag) => releasePatchPaths(root, config, tag);
+  const common = resolve(root, config.patchFile);
+  const search = resolve(root, "patches/windows7-v3-search.patch");
+  assert.deepEqual(patches("v3.17.2-ce.1"), [common, search]);
+  assert.deepEqual(patches("v3.16.3-ce.1.fix.1"), [
+    common,
+    search,
+    resolve(root, config.releasePatches["v3.16.3-ce.1.fix.1"]),
+  ]);
+  assert.deepEqual(patches("v4.2.0-ce.1"), [common]);
+  assert.deepEqual(patches("v4.2.0-ce.1.fix.1"), [common]);
 });
 
 test("只按已发布正式Release的时间排序，不跳过同一轮中的中间版本", () => {
@@ -85,6 +102,13 @@ test("写权限 job 等待源码和两条安装路径，执行可信控制代码
   );
   assert.equal(restoreWorkflows?.env.UPSTREAM_SHA, "${{ needs.prepare.outputs.upstreamSha }}");
   assert.match(restoreWorkflows.run, /git restore --source="\$UPSTREAM_SHA" --worktree/);
+  const verifySteps = workflow.jobs.verify.steps;
+  const hostBuild = verifySteps.findIndex((step) =>
+    step.run?.includes("await buildNodeReplHostBundle("),
+  );
+  assert.ok(
+    hostBuild >= 0 && hostBuild < verifySteps.findIndex((step) => step.run === "pnpm test"),
+  );
   const install = workflow.jobs.install;
   assert.deepEqual(install.needs, ["prepare", "build"]);
   assert.match(install.strategy.matrix.mode, /prepare.outputs.installModes/);

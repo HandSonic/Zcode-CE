@@ -21,7 +21,7 @@ Win7 构建关闭自动更新，防止被常规更新源替换成不支持 Win7 
 Win7 安装包内的 `resources/tools/ripgrep/rg.exe` 使用官方 ripgrep 14.1.0 x64 MSVC 发行资产。
 当前常规版的 ripgrep 依赖 Win7 缺少的 `WaitOnAddress`。Win7 构建下载并校验固定归档，
 在独立的临时目录解包并携带发行资产附带的许可证。打包门禁检查最终 `rg.exe` 的摘要。
-Windows 构建通过系统 ZIP API 解包，解包失败会立即停止构建。
+3.x 使用系统 ZIP API，4.2 使用上游随构建提供的 unzipper。解包失败会立即停止构建。
 兼容补丁包含上游的 preload 内联 Zod 修复。安装包检查所有 preload 产物是否仍外部引用 Zod，防止启动黑屏。
 
 Win7 安装器在构建时回移 [electron-builder #9769](https://github.com/electron-userland/electron-builder/pull/9769)。

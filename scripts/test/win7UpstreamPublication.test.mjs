@@ -27,7 +27,8 @@ async function publicationFixture(t, options = {}) {
   await mkdir(resolve(cwd, "config"));
   const patch = Buffer.from("trusted Win7 patch\n");
   const backport = Buffer.from("trusted tag-specific fix\n");
-  const installerName = "ZCode-CE-3.15.1-ce.1-x64-win7.exe";
+  const version = options.version ?? "3.15.1-ce.1";
+  const installerName = `ZCode-CE-${version}-x64-win7.exe`;
   const installerBytes = Buffer.from("installer produced by the validated Windows build");
   const env = {
     GITHUB_REPOSITORY: "HandSonic/Zcode-CE",
@@ -41,14 +42,14 @@ async function publicationFixture(t, options = {}) {
     schemaVersion: 1,
     upstreamRepository: "Zcode-CE/Zcode-CE",
     upstreamReleaseId: 12,
-    upstreamTag: "v3.15.1-ce.1",
+    upstreamTag: `v${version}`,
     upstreamCommit: upstream,
     upstreamPublishedAt: "2026-10-14T04:22:48Z",
-    upstreamUrl: "https://github.com/Zcode-CE/Zcode-CE/releases/tag/v3.15.1-ce.1",
-    outputTag: "win7-v3.15.1-ce.1",
+    upstreamUrl: `https://github.com/Zcode-CE/Zcode-CE/releases/tag/v${version}`,
+    outputTag: `win7-v${version}`,
     controllerCommit: base,
     candidateCommit: candidate,
-    packageVersion: "3.15.1-ce.1",
+    packageVersion: version,
     patchSha256: hash(options.backport ? Buffer.concat([patch, backport]) : patch),
     runUrl: "https://github.com/HandSonic/Zcode-CE/actions/runs/42",
   };
@@ -91,7 +92,7 @@ async function publicationFixture(t, options = {}) {
       state.release = {
         ...copy(request.body),
         id: 90,
-        html_url: "https://github.com/HandSonic/Zcode-CE/releases/tag/win7-v3.15.1-ce.1",
+        html_url: `https://github.com/HandSonic/Zcode-CE/releases/tag/${manifest.outputTag}`,
       };
       return releaseView();
     }
@@ -197,6 +198,13 @@ test("发布先建草稿，再上传核对全部附件，最后公开 prerelease
   const second = await run(fixture);
   assert.equal(second.reused, true);
   assert.deepEqual(fixture.state, before, "already published releases are immutable");
+});
+
+test("4.x 发布说明提示备份和旧版凭据回退限制", async (t) => {
+  const fixture = await publicationFixture(t, { version: "4.2.0-ce.1.fix.1" });
+  const { release } = await run(fixture);
+  assert.match(release.body, /备份.*\.zcode/);
+  assert.match(release.body, /3\.x 无法解密/);
 });
 
 test("只有控制分支选定的修订标签能发布，安装包名标识修订号", async (t) => {

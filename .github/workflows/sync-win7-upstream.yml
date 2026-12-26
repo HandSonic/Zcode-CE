@@ -109,6 +109,14 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
       - run: pnpm lint
       - run: pnpm fmt:check
+      # 插件缓存测试与 SEA 测试并行，必须在两者开始前生成宿主入口。
+      - name: Build node-repl-host before parallel plugin tests
+        run: |
+          node --input-type=module <<'NODE'
+          import { buildNodeReplHostBundle } from './apps/zcode-cli/packages/node-repl-host/scripts/build.mjs';
+          import { createZcodeSourceEsbuildPlugin } from './packages/services/test/support/zcodeEsbuildSourceResolvePlugin.mjs';
+          await buildNodeReplHostBundle({ esbuildPlugins: [createZcodeSourceEsbuildPlugin()] });
+          NODE
       - run: pnpm test
       - run: pnpm architecture:check --changed
   build:
@@ -146,6 +154,8 @@ jobs:
         run: pnpm bundle:desktop:win7
         env:
           ZCODE_ENV: production
+          # 与上游桌面发行版一致，远程部署资源不进入 Windows 安装包。
+          ZCODE_SKIP_REMOTE_ASSETS: "1"
           ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
           ELECTRON_BUILDER_BINARIES_MIRROR: https://github.com/electron-userland/electron-builder-binaries/releases/download/
       - name: Record candidate application digest
